@@ -1,7 +1,11 @@
 package ssa2ast
 
 import (
+	"bytes"
 	"go/ast"
+	"go/format"
+	"go/token"
+	"go/types"
 	"testing"
 
 	"github.com/go-quicktest/qt"
@@ -101,4 +105,168 @@ func TestTypeToExpr(t *testing.T) {
 
 	structConvAst := convAst.(*ast.StructType)
 	qt.Assert(t, qt.CmpEquals(structConvAst, structAst, astCmpOpt))
+}
+
+func TestConvertLocalType(t *testing.T) {
+	_, _, info, _ := mustParseAndTypeCheckFile(`package main
+
+func f() {
+	if true {
+		type local struct{ X int }
+		var _ local
+	}
+}
+`)
+
+	var localType *types.Named
+	for _, obj := range info.Defs {
+		if tn, ok := obj.(*types.TypeName); ok && tn.Name() == "local" {
+			localType = tn.Type().(*types.Named)
+		}
+	}
+	if localType == nil {
+		t.Fatal("local type not found")
+	}
+
+	fc := &TypeConverter{resolver: defaultImportNameResolver}
+	convAst, err := fc.Convert(localType)
+	qt.Assert(t, qt.IsNil(err))
+
+	// Local (function/block-scoped) types are inlined to their underlying
+	// type, since the name is not emitted in the converted output.
+	structAst, ok := convAst.(*ast.StructType)
+	if !ok {
+		t.Fatalf("Convert(local type) = %T, want *ast.StructType (inlined)", convAst)
+	}
+	qt.Assert(t, qt.Equals(len(structAst.Fields.List), 1))
+	qt.Assert(t, qt.Equals(structAst.Fields.List[0].Names[0].Name, "X"))
+}
+
+func TestConvertVar(t *testing.T) {
+	other := types.NewPackage("example.com/other", "other")
+	newNamed := func(name string, underlying types.Type) *types.Named {
+		obj := types.NewTypeName(token.NoPos, other, name, nil)
+		other.Scope().Insert(obj)
+		return types.NewNamed(obj, underlying, nil)
+	}
+
+	byteSlice := types.NewSlice(types.Typ[types.Uint8])
+	blob := newNamed("blob", byteSlice)
+	cell := newNamed("cell", types.NewStruct([]*types.Var{
+		types.NewVar(token.NoPos, other, "N", types.Typ[types.Int]),
+	}, nil))
+	// holds has a field of a type that cannot be written either, so its whole
+	// underlying type cannot be written.
+	holds := newNamed("holds", types.NewStruct([]*types.Var{
+		types.NewVar(token.NoPos, other, "B", blob),
+	}, nil))
+	methoded := newNamed("methoded", byteSlice)
+	methoded.AddMethod(types.NewFunc(token.NoPos, other, "Size", types.NewSignatureType(
+		types.NewVar(token.NoPos, other, "", types.NewPointer(methoded)),
+		nil, nil, nil,
+		types.NewTuple(types.NewVar(token.NoPos, other, "", types.Typ[types.Int])),
+		false,
+	)))
+	// valueMethoded implements its interface with a value receiver, so its
+	// methods are in the method set of the value that crosses the blocks.
+	valueMethoded := newNamed("valueMethoded", byteSlice)
+	valueMethoded.AddMethod(types.NewFunc(token.NoPos, other, "Size", types.NewSignatureType(
+		types.NewVar(token.NoPos, other, "", valueMethoded),
+		nil, nil, nil,
+		types.NewTuple(types.NewVar(token.NoPos, other, "", types.Typ[types.Int])),
+		false,
+	)))
+	exported := newNamed("Exported", byteSlice)
+	basicRank := newNamed("rank", types.Typ[types.Int])
+	ptrCell := types.NewPointer(cell)
+	rankSlice := types.NewSlice(basicRank)
+
+	tc := &TypeConverter{resolver: defaultImportNameResolver}
+	for _, test := range []struct {
+		name    string
+		typ     types.Type
+		uses    VarUses
+		want    string
+		wantErr bool
+	}{
+		{"unexported slice without methods", blob, VarUses{}, "[]uint8", false},
+		{"unexported struct of writable fields", cell, VarUses{}, "struct {\n\tN int\n}", false},
+		{"unexported type with a value-receiver method", valueMethoded, VarUses{}, "interface {\n\tSize() int\n}", false},
+		{"unexported type with a pointer-receiver method", methoded, VarUses{}, "[]uint8", false},
+		{"unexported struct holding an unexported type", holds, VarUses{}, "", true},
+		{"unexported basic type", basicRank, VarUses{}, "", true},
+		{"pointer to an unexported struct", ptrCell, VarUses{}, "", true},
+		{"slice of an unexported basic type", rankSlice, VarUses{}, "", true},
+		{"exported type", exported, VarUses{}, "other.Exported", false},
+		// A value-receiver method set forces the emulated interface only when a
+		// use needs it. A group used only for len, indexing, slicing, ranging or
+		// argument passing keeps the underlying type, which is the declaration
+		// those operations typecheck against.
+		{"value-receiver method used concretely", valueMethoded, VarUses{Concrete: true}, "[]uint8", false},
+		{"value-receiver method used only for its method set", valueMethoded, VarUses{MethodSet: true}, "interface {\n	Size() int\n}", false},
+		// A concrete use that an interface value also supports, such as a
+		// comparison, does not stop the interface from keeping the method set.
+		{"value-receiver method with a use an interface supports", valueMethoded, VarUses{MethodSet: true, Concrete: true}, "interface {\n	Size() int\n}", false},
+		// A use of the value's structure cannot work on the interface, and the
+		// underlying type has no method set, so no declaration serves the group
+		// and the conversion has to fail closed instead of emitting one that
+		// only half of the uses typecheck against.
+		{"value-receiver method set and structure", valueMethoded, VarUses{MethodSet: true, Concrete: true, Structural: true}, "", true},
+		{"slice without methods used concretely", blob, VarUses{Concrete: true}, "[]uint8", false},
+		{"slice without methods used for its structure", blob, VarUses{Concrete: true, Structural: true}, "[]uint8", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			expr, err := tc.ConvertVar(test.typ, test.uses)
+			if test.wantErr {
+				qt.Assert(t, qt.ErrorIs(err, ErrUnwritableVarType))
+				qt.Assert(t, qt.IsNil(expr))
+				return
+			}
+			qt.Assert(t, qt.IsNil(err))
+			qt.Assert(t, qt.Equals(exprString(t, expr), test.want))
+		})
+	}
+}
+
+func exprString(t *testing.T, expr ast.Expr) string {
+	t.Helper()
+	var buf bytes.Buffer
+	qt.Assert(t, qt.IsNil(format.Node(&buf, token.NewFileSet(), expr)))
+	return buf.String()
+}
+
+func TestConvertLocalGenericType(t *testing.T) {
+	_, _, info, _ := mustParseAndTypeCheckFile(`package main
+
+func f() {
+	type pair[T any] struct{ a, b T }
+	var p pair[int]
+	_ = p
+}
+`)
+
+	var pairType *types.Named
+	for _, obj := range info.Defs {
+		if v, ok := obj.(*types.Var); ok && v.Name() == "p" {
+			pairType = v.Type().(*types.Named)
+		}
+	}
+	if pairType == nil {
+		t.Fatal("pair type not found")
+	}
+
+	fc := &TypeConverter{resolver: defaultImportNameResolver}
+	convAst, err := fc.Convert(pairType)
+	qt.Assert(t, qt.IsNil(err))
+
+	// The instantiated type's type arguments must be substituted into the
+	// inlined underlying type; the generic type parameter T is out of scope.
+	structAst, ok := convAst.(*ast.StructType)
+	if !ok {
+		t.Fatalf("Convert(pair[int]) = %T, want *ast.StructType (inlined)", convAst)
+	}
+	qt.Assert(t, qt.Equals(len(structAst.Fields.List), 2))
+	for _, f := range structAst.Fields.List {
+		qt.Assert(t, qt.Equals(f.Type.(*ast.Ident).Name, "int"))
+	}
 }

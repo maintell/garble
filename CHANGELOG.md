@@ -1,5 +1,88 @@
 # Changelog
 
+## [v0.18.0] - 2026-09-19
+
+This release adds support for Go 1.27 and drops support for Go 1.26.
+
+Builds are now 10% to 15% faster, depending on the size of the build and the
+number of spare CPU cores, as the patched linker is now built in the background
+while packages are listed rather than right before linking.
+
+Experimental control flow obfuscation via `//garble:controlflow` is now
+reproducible for a given `-seed`, and handles many more Go constructs:
+bound method values, generic conversions, types declared in block scopes,
+named map and string types, blank struct fields, and comma-ok receives in
+`select`. Ranging over a string now reports byte offsets as the key, as Go does.
+
+`-tiny` now strips more identifying information from binaries: the text of
+fatal error messages routed through standard packages, and Linux runtime VMA
+labels. When linking externally, the native build ID added by the C toolchain
+is now stripped as well, except on macOS, where dyld requires it.
+
+`-tiny` also no longer breaks runtime behavior which depends on function names,
+such as `panicwrap`'s recoverable panics and the GC argument maps for reflect
+calls; the latter could affect memory safety in regular builds too.
+
+The detection of types used with reflection now repeats until it settles,
+rather than stopping after a single pass, so reflection use which spreads over
+a long chain of calls is no longer missed.
+
+A number of fixes are also included:
+* Allow the implicit dependencies which the go command adds for the linker,
+  such as `runtime/cgo` when linking externally
+* Resolve test-variant dependencies by their suffixed key; see #1018
+* Don't obfuscate string literals nested inside constant expressions
+* Obfuscate parenthesized `&[]byte{...}` literals; see #1056
+* Preserve the capacity of decoded byte slice literals; see #1057
+* Don't reference generic type aliases when keeping imports alive; see #1069
+* Don't patch and build the linker for `garble reverse` and `garble map`
+
+## [v0.17.0] - 2026-07-26
+
+This release continues support for Go 1.26.
+
+The new `garble map` command describes how each original name is obfuscated
+as JSON, meant for devtools which need to predict garble's name obfuscation,
+such as binding generators. See #849.
+
+The new `garble bug` command pre-fills a bug report with environment details.
+
+Builds are now a little faster and use less memory, thanks to a number of
+improvements to caching, package listing, and literal obfuscation.
+
+A number of fixes are also included:
+* Obfuscate Go constant names used via `go_asm.h` in assembly files
+* Fix more bugs relating to obfuscating generic struct types
+* Fix the reflection detection for foreign types and aliases
+
+## [v0.16.0] - 2026-04-12
+
+This release adds support for Go 1.26 and drops support for Go 1.25.
+
+A number of fixes are also included:
+* Fix a number of bugs relating to obfuscating generic struct types
+* Fix a bug where using `-tiny` would cause GODEBUG knobs to be ignored
+* Improve the reflect detection to support `gin` templates
+
+## [v0.15.0] - 2025-08-31
+
+This release adds support for Go 1.25 and drops support for Go 1.23
+and Go 1.24.
+
+Literal obfuscation is improved slightly so that deobfuscation via
+static analysis is not as easy to achieve.
+
+Attempting to obfuscate packages which inject function headers
+into the runtime via `//go:linkname` now fails in a very clear way,
+as such packages like `github.com/bytedance/sonic/loader` cannot work
+with an obfuscated runtime.
+
+A number of fixes are also included:
+* Fix obfuscating packages whose Go files all import `C`
+* Fix builds where `GOROOT` is a symbolic link
+* Fix control flow obfuscation on packages importing `unsafe`
+* Fix a regression where build flags were not obeyed in `garble reverse`
+
 ## [v0.14.2] - 2025-04-13
 
 This bugfix release fixes a number of issues and continues support
@@ -335,6 +418,10 @@ Known bugs:
 * obfuscating the standard library with `GOPRIVATE=*` is not well supported yet
 * `garble test` is temporarily disabled, as it is currently broken
 
+[v0.18.0]: https://github.com/burrowers/garble/releases/tag/v0.18.0
+[v0.17.0]: https://github.com/burrowers/garble/releases/tag/v0.17.0
+[v0.16.0]: https://github.com/burrowers/garble/releases/tag/v0.16.0
+[v0.15.0]: https://github.com/burrowers/garble/releases/tag/v0.15.0
 [v0.14.2]: https://github.com/burrowers/garble/releases/tag/v0.14.2
 [v0.14.1]: https://github.com/burrowers/garble/releases/tag/v0.14.1
 [v0.14.0]: https://github.com/burrowers/garble/releases/tag/v0.14.0

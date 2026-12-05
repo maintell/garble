@@ -1,0 +1,92 @@
+# Link a binary importing std packages, including vendored copies.
+# This seed renames runtime.GC to runtime.NowI8m, which contains time.Now.
+exec garble -seed=FX4AAAAAAAA build -o=main$exe ./std_importer
+! stderr . # no warnings
+grep '\x00runtime\.NowI8m\x00' main$exe
+# Function names are NUL-delimited; do not match part of a runtime hash.
+! grep '\x00(net/http\.ListenAndServe|runtime/debug\.WriteHeapDump|time\.Now|syscall\.Listen)\x00' main$exe
+
+[short] stop # rebuilding std is slow
+
+# Try garbling all of std, given some std packages.
+# No need for a main package here; building the std packages directly works the
+# same, and is faster as we don't need to link a binary.
+# This used to cause multiple errors, mainly since std vendors some external
+# packages so we must properly support ImportMap.
+# Plus, some packages like net make heavy use of complex features like Cgo.
+# Unsupported std packages such as runtime/cgo and FIPS remain excluded.
+exec garble build std
+! stderr . # no warnings
+
+# Ensure that the embedded runtime.GOROOT and runtime.Version are unset.
+# Note that testscript sets GOROOT explicitly, which we don't want to use.
+env GOROOT=
+exec ./main$exe
+cmp stdout std_importer.stdout
+
+# The same low-level std packages appear in plain sight in regular builds.
+go build -o=main_regular$exe ./std_importer
+grep '\x00net/http\.ListenAndServe\x00' main_regular$exe
+grep '\x00runtime/debug\.WriteHeapDump\x00' main_regular$exe
+grep '\x00time\.Now\x00' main_regular$exe
+grep '\x00syscall\.Listen\x00' main_regular$exe
+
+# Also check that a full rebuild is reproducible, via a new GOCACHE.
+# This is slow, but necessary to uncover bugs hidden by the build cache.
+# We also forcibly rebuild runtime on its own, given it used to be non-reproducible
+# due to its use of linknames pointing at std packages it doesn't depend upon.
+# We don't use std_importer as rebuilding so much of std is unnecessary.
+[darwin] skip 'see https://github.com/burrowers/garble/issues/609'
+exec garble build -o=debug$exe ./debug_importer
+env GOCACHE=${WORK}/gocache-empty
+exec garble build runtime
+exec garble build -o=debug_rebuild$exe ./debug_importer
+bincmp debug_rebuild$exe debug$exe
+-- go.mod --
+module test/main
+
+go 1.23
+-- std_importer/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"runtime/pprof"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func main() {
+	// Ensure that embedded information in the runtime is missing.
+	fmt.Printf("runtime.GOROOT: %q\n", runtime.GOROOT())
+	fmt.Printf("runtime.Version: %q\n", runtime.Version())
+
+	// We just want to ensure these build and link OK, but we don't need to run them.
+	if len(os.Args) > 5 {
+		http.ListenAndServe("", nil)
+		debug.WriteHeapDump(1)
+		runtime.GC()
+		time.Now()
+		syscall.Listen(0, 1)
+		testing.MainStart(nil, nil, nil, nil, nil)
+		pprof.StartCPUProfile(nil)
+	}
+}
+-- debug_importer/main.go --
+package main
+
+import "runtime/debug"
+
+func main() {
+	// debug.WriteHeapDump is particularly interesting,
+	// as it is implemented by runtime via a linkname.
+	debug.WriteHeapDump(1)
+}
+-- std_importer.stdout --
+runtime.GOROOT: ""
+runtime.Version: "unknown"

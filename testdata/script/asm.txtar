@@ -3,7 +3,7 @@
 # TODO: support arm64, at least
 [!amd64] skip 'the assembly is only written for amd64'
 
-exec garble build
+exec garble -literals build
 exec ./main
 cmp stderr main.stderr
 ! binsubstr main$exe 'test/main' 'addJmp' 'AddImpl' 'garble_'
@@ -21,7 +21,8 @@ stdin empty-reverse.txt
 ! exec garble reverse .
 ! stderr .
 
-exec garble -tiny build
+cp imported/imported_amd64.s imported/backing.txt
+exec garble -tiny build -overlay overlay.json
 exec ./main
 cmp stderr main.stderr
 ! binsubstr main$exe 'addJmp' 'AddImpl'
@@ -38,6 +39,9 @@ go 1.23
 package main
 
 import (
+	"fmt"
+	"os"
+
 	"test/with.many.dots/main/imported"
 )
 
@@ -50,7 +54,95 @@ var goData = [4]uint64{1, 2, 3, 4}
 func modifyGoData()
 func modifyGoData2()
 
+// Args holds arguments for the assembly function.
+// The Go compiler generates go_asm.h with constants like:
+// - Args_a12 (offset of field a12)
+// - Args__size (size of the struct)
+type Args struct {
+	// Note that "a1" is a prefix of both "a12" and "a123".
+	// A naive search-and-replace would incorrectly match prefixes.
+	a12, a1, a123 int64
+}
+
+// addArgs computes a12 + a1 + a123 using go_asm.h constants
+func addArgs(args *Args) int64
+
+// argsSize returns the size of Args struct using go_asm.h constant
+func argsSize() int64
+
+// dotData and dotDataHeader are read-only symbols whose bytes are program data
+// beginning with a middle dot; the second one is defined by a header macro.
+var dotData [16]byte
+var dotDataHeader [16]byte
+
+// dotMacro and dotMacroHeader take their bytes from a macro body, so the
+// middle dot is written in a #define line rather than beside a $ operand.
+var dotMacro [16]byte
+var dotMacroHeader [16]byte
+
+// dotRune is a two-byte read-only symbol holding a rune constant.
+var dotRune [2]byte
+
+// nameData is read-only program data whose bytes spell a go_asm.h constant
+// name. The bytes are not a reference to that constant, so they have to
+// survive unchanged.
+var nameData [16]byte
+
+// commentData and commentDataHeader hold a // inside a string operand, which
+// is program data rather than the start of a comment; the second one is
+// defined by a header macro.
+var commentData [12]byte
+var commentDataHeader [12]byte
+
+const asmZero = 0
+
+var asmLiteral = "an assembly-only string global"
+
+func asmLiteralValue() string
+
+type Inline struct {
+	v int64
+}
+
+type Alias = Inline
+
+type Box[T any] struct {
+	V T
+}
+
+// All embeds one field of each spelling: a named struct type, a pointer to
+// one, an alias, and an instantiated generic type. go_asm.h names an
+// embedded field's offset after the embedded type, so an obfuscated build
+// has to rewrite those constants to the renamed type.
+type All struct {
+	Args
+	*Inline
+	Alias
+	Box[int]
+}
+
+// allOffsets sums the go_asm.h constants of All's embedded fields.
+func allOffsets() int64
+
+// nestedOffset reads a go_asm.h constant from a header which the .s file
+// reaches through another header.
+func nestedOffset() int64
+
+// spacedOffset reads a go_asm.h constant from a header the .s file reaches
+// through an include directive with a space after the hash, which cmd/asm
+// accepts and which is therefore a local include like any other.
+func spacedOffset() int64
+
+// nestedAdd writes to goData through a macro from the same nested header.
+func nestedAdd()
+
+// dupValues adds the values of two headers which share a basename.
+func dupValues() int64
+
 func main() {
+	if asmLiteralValue() != "an assembly-only string global" {
+		panic("assembly-only literal initializer removed")
+	}
 	println(addJmpPkgPath(1, 2))
 	println(addJmpPkgName(1, 2))
 
@@ -61,21 +153,42 @@ func main() {
 	println(goData[0], goData[1])
 
 	println(imported.AddImpl(3, 4))
+
+	println(addArgs(&Args{a12: 5, a1: 10, a123: 20}))
+	println(argsSize())
+	println(allOffsets())
+	println(nestedOffset())
+	println(spacedOffset())
+	nestedAdd()
+	println(goData[2])
+	println(dupValues())
+	fmt.Fprintf(os.Stderr, "dot=%x header=%x rune=%x comment=%s commentHeader=%s macro=%x macroHeader=%x name=%s\n", dotData, dotDataHeader, dotRune, commentData, commentDataHeader, dotMacro, dotMacroHeader, nameData)
 }
 
 -- garble_main_amd64.s --
+#include "textflag.h"
+#include "go_asm.h"
 #include "garble_define_amd64.h"
-
-#include "extra/garble_define2_amd64.h" // Inline: many·special∕asm·runes.
+#include "extra//garble_define2_amd64.h" // Inline: many·special∕asm·runes.
+#include "nested_amd64.h"
+# include "spaced_amd64.h"
+#include "one/shared.h"
+#include "two/shared.h"
 
 // A comment may include many·special∕asm·runes and it's okay.
 //No space: many·special∕asm·runes.
 	// Indented: many·special∕asm·runes.
+/* A block comment may separate words · words and it's okay. */
+/*No space: many·special∕asm·runes.*/
 DATA bar+0(SB)/8, $0 // Inline: many·special∕asm·runes.
+
+// The bytes of a macro body are program data, even when the macro is defined
+// in the file that uses it.
+#define DOT_MACRO "·abcdefghijklm"
 
 // Reference an imported package by its package path.
 TEXT ·addJmpPkgPath(SB),$0-16
-	JMP test∕with·many·dots∕main∕imported·AddImpl(SB)
+	JMP clib·add(SB) /* jump · through C */
 
 // Reference the current package by its package name.
 TEXT ·addJmpPkgName(SB),$0-16
@@ -91,11 +204,124 @@ TEXT ·modifyGoData2(SB),$0-16
 	ADDL $34,·goData+8(SB) // note the lack of a space
 	RET
 
+TEXT ·addArgs(SB), $0-16
+	MOVQ args+0(FP), R11
+	MOVQ Args_a12(R11), AX
+	MOVQ Args_a1(R11), BX
+	ADDQ BX, AX
+	MOVQ Args_a123(R11), BX
+	ADDQ BX, AX
+	MOVQ AX, ret+8(FP)
+	RET
+
+TEXT ·asmLiteralValue(SB), $0-16
+	MOVQ ·asmLiteral+0(SB), AX
+	MOVQ AX, ret+0(FP)
+	MOVQ ·asmLiteral+8(SB), AX
+	MOVQ AX, ret+8(FP)
+	RET
+
+// Assembly data can begin with a middle dot; the bytes are program data, not a
+// symbol reference, so they have to survive unchanged.
+GLOBL ·dotData(SB), RODATA|NOPTR, $16
+DATA ·dotData+0(SB)/16, $"·abcdefghijklm"
+
+GLOBL ·dotRune(SB), RODATA|NOPTR, $2
+DATA ·dotRune+0(SB)/2, $'·'
+
+// A go_asm.h constant name inside a string operand is program data. The bytes
+// are written to the object file as they are, so rewriting them would both
+// corrupt the data and disagree with the operand's declared size.
+GLOBL ·nameData(SB), RODATA|NOPTR, $16
+DATA ·nameData+0(SB)/16, $"Args__size::data"
+
+// The // inside each string operand is program data, not a comment.
+GLOBL ·commentData(SB), RODATA|NOPTR, $12
+DATA ·commentData+0(SB)/12, $"http://a.com" // A real inline comment.
+
+GLOBL ·commentDataHeader(SB), RODATA|NOPTR, $12
+COMMENT_DATA_HEADER
+
+GLOBL ·dotDataHeader(SB), RODATA|NOPTR, $16
+DOT_DATA_HEADER
+
+GLOBL ·dotMacro(SB), RODATA|NOPTR, $16
+DATA ·dotMacro+0(SB)/16, $DOT_MACRO
+
+GLOBL ·dotMacroHeader(SB), RODATA|NOPTR, $16
+DATA ·dotMacroHeader+0(SB)/16, $DOT_MACRO_HEADER
+
+TEXT ·argsSize(SB), $0-8
+	MOVQ $Args__size, AX
+	ADDQ $const_asmZero, AX
+	ADDQ $ASM_ZERO, AX
+	MOVQ AX, ret+0(FP)
+	RET
+
+TEXT ·allOffsets(SB), $0-8
+	MOVQ $All_Args, AX
+	ADDQ $All_Inline, AX
+	ADDQ $All_Alias, AX
+	ADDQ $All_Box, AX
+	ADDQ $All__size, AX
+	MOVQ AX, ret+0(FP)
+	RET
+
+TEXT ·nestedOffset(SB), $0-8
+	MOVQ $NESTED_OFFSET, AX
+	MOVQ AX, ret+0(FP)
+	RET
+
+TEXT ·spacedOffset(SB), $0-8
+	MOVQ $SPACED_OFFSET, AX
+	MOVQ AX, ret+0(FP)
+	RET
+
+TEXT ·nestedAdd(SB), $0-0
+	NESTED_ADD
+	RET
+
+TEXT ·dupValues(SB), $0-8
+	MOVQ $ONE_VALUE+TWO_VALUE, AX
+	MOVQ AX, ret+0(FP)
+	RET
+
+-- nested_amd64.h --
+// This header names a go_asm.h constant and a package symbol from a header it
+// includes, so both have to be rewritten in the copy the assembler reads.
+#include "nested_values_amd64.h"
+
+-- nested_values_amd64.h --
+#define NESTED_OFFSET Args_a1
+#define NESTED_ADD \
+	ADDL $7, ·goData+16(SB)
+
+-- spaced_amd64.h --
+// cmd/asm reads '#' and then the directive word, so whitespace between them is
+// legal; this header names a go_asm.h constant and is reached that way, so the
+// constant still has to be rewritten in the copy the assembler reads.
+#define SPACED_OFFSET Args_a1
+
+-- one/shared.h --
+#define ONE_VALUE 5
+
+-- two/shared.h --
+#define TWO_VALUE 6
+
+-- clib_amd64.s --
+// Assembly symbols can use a qualifier which is not a Go package.
+TEXT clib·add(SB),$0-16
+	JMP test∕with·many·dots∕main∕imported·AddImpl(SB)
+
 -- garble_define_amd64.h --
 #define addGoDataTo(arg) \
 	ADDL arg, ·goData+0(SB)
 
 -- extra/garble_define2_amd64.h --
+#define DOT_DATA_HEADER DATA ·dotDataHeader+0(SB)/16, $"·abcdefghijklm"
+#define DOT_MACRO_HEADER "·abcdefghijklm"
+#define COMMENT_DATA_HEADER DATA ·commentDataHeader+0(SB)/12, $"http://b.com"
+#define ASM_ZERO const_asmZero
 #define addGoDataTo2(arg) \
 	ADDL arg, ·goData+0(SB)
 
@@ -154,4 +380,14 @@ TEXT ·AddImpl(SB),$0-16
 13 36
 25 70
 7
+35
+24
+144
+8
+8
+10
+11
+dot=2e6162636465666768696a6b6c6d0000 header=2e6162636465666768696a6b6c6d0000 rune=2e00 comment=http://a.com commentHeader=http://b.com macro=2e6162636465666768696a6b6c6d0000 macroHeader=2e6162636465666768696a6b6c6d0000 name=Args__size::data
+-- overlay.json --
+{"Replace":{"imported/imported_amd64.s":"imported/backing.txt"}}
 -- empty-reverse.txt --

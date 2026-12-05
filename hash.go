@@ -99,7 +99,7 @@ var (
 // and returns a new hash which also contains garble's own deterministic inputs.
 //
 // This includes garble's own version, obtained via its own binary's content ID,
-// as well as any other options which affect a build, such as GOGARBLE and -tiny.
+// as well as any other options which affect a build, such as -tiny.
 func addGarbleToHash(inputHash []byte) [sha256.Size]byte {
 	// Join the two content IDs together into a single base64-encoded sha256
 	// sum. This includes the original tool's content ID, and garble's own
@@ -110,12 +110,22 @@ func addGarbleToHash(inputHash []byte) [sha256.Size]byte {
 		panic("missing binary content ID")
 	}
 	hasher.Write(sharedCache.BinaryContentID)
+	io.WriteString(hasher, " linkname-actions=")
+	hasher.Write(sharedCache.LinknameActionID[:])
 
-	// We also need to add the selected options to the full version string,
-	// because all of them result in different output. We use spaces to
-	// separate the env vars and flags, to reduce the chances of collisions.
-	fmt.Fprintf(hasher, " GOGARBLE=%s", sharedCache.GOGARBLE)
+	// Include options which affect the build output in the hash.
 	appendFlags(hasher, true)
+	if flagLiterals {
+		// -X now changes compiled initializers, not just the final link.
+		fmt.Fprintf(hasher, " ldflags=%q", flagValue(effectiveBuildFlags(sharedCache.GoEnv.GOFLAGS, sharedCache.ForwardBuildFlags), "-ldflags"))
+	}
+	// Libraries and plugins must not reuse objects with weak literal init calls.
+	if flagLiterals && sharedCache.strongLiteralInit() {
+		io.WriteString(hasher, " literal-inits=strong")
+	}
+	if len(sharedCache.Words) > 0 {
+		fmt.Fprintf(hasher, " wordlist=%d:%s", sharedCache.WordCount, strings.Join(sharedCache.Words, ","))
+	}
 	// addGarbleToHash returns the sum buffer, so we need a new copy.
 	// Otherwise the next use of the global sumBuffer would conflict.
 	var sumBuffer [sha256.Size]byte
@@ -143,16 +153,10 @@ func appendFlags(w io.Writer, forBuildHash bool) {
 	if flagDebugDir != "" && !forBuildHash {
 		// -debugdir is a bit special.
 		//
-		// When passing down flags via -toolexec,
-		// we do want the actual flag value to be kept.
+		// When passing down flags via -toolexec, keep the actual flag value.
 		//
-		// For build hashes, we can skip the flag entirely,
-		// as it doesn't affect obfuscation at all.
-		//
-		// TODO: in the future, we could avoid using the -a build flag
-		// by using "-debugdir=yes" here, and caching the obfuscated source.
-		// Incremental builds would recover the cached source
-		// to repopulate the output directory if it was removed.
+		// For build hashes, skip the flag entirely, as it doesn't affect
+		// obfuscation output.
 		io.WriteString(w, " -debugdir=")
 		io.WriteString(w, flagDebugDir)
 	}
@@ -170,6 +174,9 @@ func appendFlags(w io.Writer, forBuildHash bool) {
 
 func buildidOf(path string) (string, error) {
 	cmd := exec.Command("go", "tool", "buildid", path)
+	// "go tool" may build cmd/buildid on demand for the host. Do not let
+	// the target's cgo compiler, experiments, or flags affect that build.
+	cmd.Env = append(cmd.Environ(), "GOOS=", "GOARCH=", "GOEXPERIMENT=", "GOFLAGS=", "CGO_ENABLED=", "CC=", "CXX=")
 	out, err := cmd.Output()
 	if err != nil {
 		if err, _ := err.(*exec.ExitError); err != nil {
@@ -204,7 +211,8 @@ func toUpper(b byte) byte { return b - ('a' - 'A') }
 func runtimeHashWithCustomSalt(salt []byte) uint32 {
 	hasher.Reset()
 	if !flagSeed.present() {
-		hasher.Write(sharedCache.ListedPackages["runtime"].GarbleActionID[:])
+		runtimePkg, _ := sharedCache.ListedPackages.get("runtime")
+		hasher.Write(runtimePkg.GarbleActionID[:])
 	} else {
 		hasher.Write(flagSeed.bytes)
 	}
@@ -226,6 +234,14 @@ func entryOffKey() uint32 {
 }
 
 func hashWithPackage(pkg *listedPackage, name string) string {
+	return hashWithListingIdentity(pkg.namingPackage(), name)
+}
+
+// hashWithListingIdentity hashes name with the identity of one listing entry,
+// ignoring that a test variant shares its identity with its plain package. It
+// is only for values which must stay unique per listing, such as the temporary
+// source directory of a compile.
+func hashWithListingIdentity(pkg *listedPackage, name string) string {
 	// If the user provided us with an obfuscation seed,
 	// we use that with the package import path directly..
 	// Otherwise, we use GarbleActionID as a fallback salt.
@@ -339,6 +355,10 @@ func hashWithCustomSalt(salt []byte, name string) string {
 	hasher.Write(flagSeed.bytes)
 	io.WriteString(hasher, name)
 	sum := hasher.Sum(sumBuffer[:0])
+
+	if sharedCache != nil && len(sharedCache.Words) > 0 {
+		return wordListName(sum, name)
+	}
 
 	// The byte after neededSumBytes is never used as part of the name,
 	// but it is still deterministic and hard to predict,

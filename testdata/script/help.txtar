@@ -39,13 +39,20 @@ stderr 'Run .go help test.'
 ! stderr 'Garble obfuscates Go code'
 ! stdout .
 
+! exec garble install -h
+stderr 'garble .* install'
+stderr 'This command wraps "go install"'
+stderr 'usage: go install'
+! stderr 'Garble obfuscates Go code'
+! stdout .
+
 ! exec garble reverse -h
-stderr 'garble \[garble flags\] reverse \[build flags\] package \[files\]'
+stderr 'garble \[garble flags\] reverse \[build flags\] \[-test\] package \[files\]'
 ! stderr 'usage: go '
 ! stdout .
 
 ! exec garble help reverse
-stderr 'garble \[garble flags\] reverse \[build flags\] package \[files\]'
+stderr 'garble \[garble flags\] reverse \[build flags\] \[-test\] package \[files\]'
 ! stderr 'usage: go '
 ! stdout .
 

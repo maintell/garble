@@ -1,0 +1,2212 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/token"
+	"go/types"
+	"io/fs"
+	"log"
+	"maps"
+	mathrand "math/rand"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/tools/go/ast/astutil"
+	"golang.org/x/tools/go/ssa"
+	"mvdan.cc/garble/internal/ctrlflow"
+	"mvdan.cc/garble/internal/literals"
+)
+
+// cmd/bundle will include a go:generate directive in its output by default.
+// Ours specifies a version and doesn't assume bundle is in $PATH, so drop it.
+
+//go:generate go tool bundle -o cmdgo_quoted.go -prefix cmdgoQuoted cmd/internal/quoted
+//go:generate sed -i /go:generate/d cmdgo_quoted.go
+
+// computeLinkerVariableStrings resolves -X assignments before literal obfuscation.
+func computeLinkerVariableStrings(pkg *types.Package, files []*ast.File, isMain bool) (map[*types.Var]string, error) {
+	values := make(map[*types.Var]string)
+	ldflags, err := cmdgoQuotedSplit(flagValue(effectiveBuildFlags(sharedCache.GoEnv.GOFLAGS, sharedCache.ForwardBuildFlags), "-ldflags"))
+	if err != nil {
+		return nil, err
+	}
+	pkgPath, _, _ := strings.Cut(pkg.Path(), " [")
+	// cmd/link matches -X against symbol names, so the name a variable emits
+	// after any //go:linkname directive decides whether the assignment applies.
+	symPath := pkgPath
+	if isMain {
+		symPath = "main"
+	}
+	linknamed := linknamedVariableTargets(files)
+	for val := range flagValues(ldflags, "-X") {
+		fullName, value, found := strings.Cut(val, "=")
+		i := strings.LastIndexByte(fullName, '.')
+		if !found || i < 0 {
+			continue // let cmd/link report malformed flags
+		}
+		path, name := fullName[:i], fullName[i+1:]
+		// -X main targets the executable, including generated test mains.
+		if (path == "main" && !isMain) || (path != "main" && path != pkgPath) {
+			continue // not the current package
+		}
+		obj, _ := pkg.Scope().Lookup(name).(*types.Var)
+		if obj == nil {
+			continue // no such variable; skip
+		}
+		// A //go:linkname directive which points the declaration at another
+		// symbol makes -X on the local name a no-op in plain Go, as the local
+		// name is no longer a symbol. Injecting the value would change the
+		// program's behavior instead.
+		if target, ok := linknamed[name]; ok && target != symPath+"."+name {
+			continue
+		}
+		if !types.Identical(obj.Type(), types.Typ[types.String]) {
+			return nil, fmt.Errorf("%s: cannot set with -X: not a var of type string (%s)", obj.Name(), obj.Type())
+		}
+		values[obj] = value
+	}
+	return values, nil
+}
+
+// linknamedVariableTargets reports the target symbol of every two-argument
+// //go:linkname directive attached to a variable declaration, keyed by the
+// directive's local name. Variables without such a directive, or with the
+// one-argument form, keep their own symbol name.
+func linknamedVariableTargets(files []*ast.File) map[string]string {
+	targets := make(map[string]string)
+	record := func(docs []*ast.CommentGroup, names []*ast.Ident) {
+		for _, doc := range docs {
+			if doc == nil {
+				continue
+			}
+			for _, comment := range doc.List {
+				dir, ok := ast.ParseDirective(token.NoPos, comment.Text)
+				if !ok || dir.Tool != "go" || (dir.Name != "linkname" && dir.Name != "linknamestd") {
+					continue
+				}
+				// //go:linkname localName newName
+				fields := strings.Fields(comment.Text)
+				if len(fields) != 3 {
+					continue
+				}
+				for _, name := range names {
+					if name.Name == fields[1] {
+						targets[name.Name] = fields[2]
+					}
+				}
+			}
+		}
+	}
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			genDecl, ok := decl.(*ast.GenDecl)
+			if !ok || genDecl.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range genDecl.Specs {
+				valueSpec := spec.(*ast.ValueSpec)
+				// A directive directly above a single-spec declaration is
+				// attached to the GenDecl rather than the ValueSpec.
+				record([]*ast.CommentGroup{valueSpec.Doc, genDecl.Doc}, valueSpec.Names)
+			}
+		}
+	}
+	return targets
+}
+
+// typecheck type-checks the package, populating only the [types.Info] maps that
+// garble actually consumes. Types, Defs, and Uses drive the renaming and literal
+// passes; Implicits is read by [types.Info.PkgNameOf]. Selections and Instances
+// are only read by the go/ssa builder, so they are requested via withSSAInfo for
+// the packages that build SSA (control flow obfuscation and reflect detection).
+// Scopes is deliberately omitted, as nothing reads it.
+func typecheck(pkgPath string, files []*ast.File, origImporter importerWithMap, withSSAInfo bool) (*types.Package, *types.Info, error) {
+	info := &types.Info{
+		Types:     make(map[ast.Expr]types.TypeAndValue),
+		Defs:      make(map[*ast.Ident]types.Object),
+		Uses:      make(map[*ast.Ident]types.Object),
+		Implicits: make(map[ast.Node]types.Object),
+	}
+	if withSSAInfo {
+		info.Selections = make(map[*ast.SelectorExpr]*types.Selection)
+		info.Instances = make(map[*ast.Ident]types.Instance)
+	}
+	origTypesConfig := types.Config{
+		// Note that we don't set GoVersion here. Any Go language version checks
+		// are performed by the upfront `go list -json -compiled` call.
+		Importer: origImporter,
+		Sizes:    types.SizesFor("gc", sharedCache.GoEnv.GOARCH),
+	}
+	pkg, err := origTypesConfig.Check(pkgPath, fset, files, info)
+	if err != nil {
+		return nil, nil, fmt.Errorf("typecheck error: %v", err)
+	}
+	return pkg, info, err
+}
+
+// computeFieldToStruct visits every reachable type after typechecking a package
+// to map from a struct field back to its containing struct type.
+// We only record uninstantiated or "origin" fields and types,
+// given that a generic type and its instance must share names.
+//
+// Since types can be recursive, we need a map to avoid cycles.
+// We only need to track named types as done, as all cycles must use them.
+func computeFieldToStruct(info *types.Info) map[*types.Var]*types.Struct {
+	done := make(map[*types.Named]bool)
+	fieldToStruct := make(map[*types.Var]*types.Struct)
+
+	// Run recordType on all types reachable via [types.Info].
+	for _, tv := range info.Types {
+		recordFieldToStruct(tv.Type, done, fieldToStruct)
+	}
+	return fieldToStruct
+}
+
+// transformerForListedPackage parses and type-checks an already-listed package,
+// returning a transformer primed for [transformer.obfuscatedObjectName]. It is for
+// commands like reverse and map which inspect names without compiling, so it skips
+// the SSA, literal, and caching setup that transformCompile does.
+func transformerForListedPackage(lpkg *listedPackage) (*transformer, []*ast.File, error) {
+	files, err := parseFiles(lpkg, lpkg.Dir, lpkg.CompiledGoFiles)
+	if err != nil {
+		return nil, nil, err
+	}
+	origImporter := importerForPkg(lpkg)
+	pkg, info, err := typecheck(lpkg.ImportPath, files, origImporter, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	tf := &transformer{
+		curPkg:        lpkg,
+		pkg:           pkg,
+		info:          info,
+		origImporter:  origImporter,
+		fieldToStruct: computeFieldToStruct(info),
+	}
+	return tf, files, nil
+}
+
+func recordFieldToStruct(typ types.Type, done map[*types.Named]bool, fieldToStruct map[*types.Var]*types.Struct) {
+	switch typ := typ.(type) {
+	case interface{ Elem() types.Type }:
+		recordFieldToStruct(typ.Elem(), done, fieldToStruct)
+	case *types.Alias:
+		recordFieldToStruct(typ.Rhs(), done, fieldToStruct)
+	case *types.Named:
+		if done[typ] {
+			return
+		}
+		done[typ] = true
+		recordFieldToStruct(typ.Origin().Underlying(), done, fieldToStruct)
+	case *types.Struct:
+		for field := range typ.Fields() {
+			// Field names are salted with the identity of their parent struct,
+			// and that salt does not include field types, so an instantiated
+			// struct hashes its fields exactly like the declaration it came
+			// from. Record the substituted struct against the origin field,
+			// because a package which only sees an instantiated signature, as
+			// when it calls a generic function in another package, can never
+			// reach the struct which declares that field.
+			origin := field.Origin()
+			prev := fieldToStruct[origin]
+			if prev == nil {
+				fieldToStruct[origin] = typ
+			} else if prev != typ && hashWithStruct(prev, origin) != hashWithStruct(typ, origin) {
+				// If this struct field is already done, ensure we got the same result.
+				// If we didn't, then this is most likely a bug we need to fix.
+				panic(fmt.Sprintf("inconsistent fieldToStruct results: %s vs %s", prev, typ))
+			}
+			if field.Embedded() {
+				recordFieldToStruct(field.Type(), done, fieldToStruct)
+			}
+		}
+	}
+}
+
+// isSafeForInstanceType returns true if the passed type is safe for var declaration.
+// Unsafe types: generic types, generic type aliases, and non-method interfaces.
+func isSafeForInstanceType(t types.Type) bool {
+	// A generic alias cannot be used without instantiation,
+	// and types.Unalias below would hide its type parameters.
+	if alias, ok := t.(*types.Alias); ok && alias.TypeParams().Len() > 0 {
+		return false
+	}
+	switch t := types.Unalias(t).(type) {
+	case *types.Basic:
+		return t.Kind() != types.Invalid
+	case *types.Named:
+		if t.TypeParams().Len() > 0 {
+			return false
+		}
+		return isSafeForInstanceType(t.Underlying())
+	case *types.Signature:
+		return t.TypeParams().Len() == 0
+	case *types.Interface:
+		return t.IsMethodSet()
+	}
+	return true
+}
+
+// namedType tries to obtain the *types.TypeName behind a type, if there is one.
+// This is useful to obtain "testing.T" from "*testing.T", or to obtain the type
+// declaration object from an embedded field.
+// Note that, for a type alias, this gives the alias name.
+func namedType(t types.Type) *types.TypeName {
+	switch t := t.(type) {
+	case *types.Alias:
+		return t.Obj()
+	case *types.Named:
+		return t.Obj()
+	case *types.Pointer:
+		return namedType(t.Elem())
+	default:
+		return nil
+	}
+}
+
+func splitFlagsFromArgs(all []string) (flags, args []string) {
+	for i := 0; i < len(all); i++ {
+		arg := all[i]
+		if arg == "--" {
+			// Keep the separator for cmd/go, but do not consume its package.
+			return all[: i+1 : i+1], all[i+1:]
+		}
+		if !strings.HasPrefix(arg, "-") {
+			return all[:i:i], all[i:]
+		}
+		if strings.HasPrefix(arg, "--") {
+			arg = arg[1:]
+		}
+		if booleanFlags[arg] || strings.Contains(arg, "=") {
+			// Either "-bool" or "-name=value".
+			continue
+		}
+		// "-name value", so the next arg is part of this flag.
+		i++
+	}
+	return all, nil
+}
+
+func alterTrimpath(flags []string) []string {
+	trimpath := flagValue(flags, "-trimpath")
+
+	// Add our temporary dir to the beginning of -trimpath, so that we don't
+	// leak temporary dirs. Needs to be at the beginning, since there may be
+	// shorter prefixes later in the list, such as $PWD if TMPDIR=$PWD/tmp.
+	return flagSetValue(flags, "-trimpath", sharedTempDir+"=>;"+trimpath)
+}
+
+// transformer holds all the information and state necessary to obfuscate a
+// single Go package.
+type transformer struct {
+	compilerMethodNames string
+
+	// coverageNames holds the original generated names; the compiler receives
+	// a rewritten -coveragecfg matching the transformed declarations.
+	coverageNames struct {
+		MetaVar       string
+		PkgIdVar      string
+		CounterPrefix string
+	}
+	embeddedValues map[ast.Expr]literals.EmbeddedValue
+	// curPkg holds basic information about the package being currently compiled or linked.
+	curPkg *listedPackage
+
+	// curPkgCache is the pkgCache for curPkg.
+	curPkgCache pkgCache
+
+	// The type-checking results; the package itself, and the Info struct.
+	pkg  *types.Package
+	info *types.Info
+
+	// linkerVariableStrings records objects for variables used in -ldflags=-X flags,
+	// as well as the strings the user wants to inject them with.
+	// Used when obfuscating literals, so that we obfuscate the injected value.
+	linkerVariableStrings map[*types.Var]string
+
+	literalGlobalInits []literals.GlobalInit
+	linknamedGlobals   map[*types.Var]bool
+
+	// fieldToStruct helps locate struct types from any of their field
+	// objects. Useful when obfuscating field names. See [computeFieldToStruct].
+	fieldToStruct map[*types.Var]*types.Struct
+
+	// obfRand is initialized by transformCompile and used during obfuscation.
+	// It is left nil at init time, so that we only use it after it has been
+	// properly initialized with a deterministic seed.
+	// It must only be used for deterministic obfuscation;
+	// if it is used for any other purpose, we may lose determinism.
+	obfRand *mathrand.Rand
+
+	// origImporter is a go/types importer which uses the original versions
+	// of packages, without any obfuscation. This is helpful to make
+	// decisions on how to obfuscate our input code.
+	origImporter importerWithMap
+
+	// usedAllImportsFiles is used to prevent multiple calls of tf.useAllImports function on one file
+	// in case of simultaneously applied control flow and literals obfuscation
+	usedAllImportsFiles map[*ast.File]bool
+}
+
+var transformMethods = map[string]func(*transformer, []string) ([]string, error){
+	"asm":     (*transformer).transformAsm,
+	"compile": (*transformer).transformCompile,
+	"link":    (*transformer).transformLink,
+}
+
+func (tf *transformer) transformAsm(args []string) ([]string, error) {
+	flags, paths := splitFlagsFromFiles(args, ".s")
+
+	// When assembling, the import path can make its way into the output object file.
+	flags = flagSetValue(flags, "-p", tf.curPkg.obfuscatedImportPath())
+
+	flags = alterTrimpath(flags)
+
+	// The assembler runs twice; the first with -gensymabis,
+	// where we continue below and we obfuscate all the source.
+	// The second time, without -gensymabis, we reconstruct the paths to the
+	// obfuscated source files and reuse them to avoid work.
+	newPaths := make([]string, 0, len(paths))
+	if !slices.Contains(args, "-gensymabis") {
+		// Replace go_asm.h constant names; see [saveGoAsmNames].
+		// This can't be done in the gensymabis pass as the compiler hasn't run by then.
+		nameMap := loadGoAsmNames(tf.curPkg)
+		pkgDir := filepath.Join(sharedTempDir, tf.curPkg.obfuscatedSourceDir())
+		// The first pass archived this package's assembly and its local
+		// includes before the go_asm.h names were rewritten, so remember the
+		// rewritten text and update those archives below; otherwise the
+		// -debugdir tree pairs obfuscated Go sources with plaintext constants.
+		var rewritten map[string][]byte
+		rewrite := func(path, relPath string) error {
+			content, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			new := replaceGoAsmNames(string(content), nameMap)
+			if new == string(content) {
+				return nil
+			}
+			if err := os.WriteFile(path, []byte(new), 0o666); err != nil {
+				return err
+			}
+			if flagDebugDir != "" {
+				if rewritten == nil {
+					rewritten = make(map[string][]byte)
+				}
+				rewritten[relPath] = []byte(new)
+			}
+			return nil
+		}
+		if len(nameMap) > 0 {
+			// The first assembler pass also copied local includes into this
+			// directory. Their go_asm.h references need the same fixup.
+			goFiles := make(map[string]bool)
+			for _, path := range tf.curPkg.CompiledGoFiles {
+				goFiles[filepath.Base(path)] = true
+			}
+			// A copy whose name had to differ from "garbled_"+basename is
+			// archived under the basename the first pass recorded for it.
+			renamed := copiedNames(pkgDir)
+			entries, err := os.ReadDir(pkgDir)
+			if err != nil {
+				return nil, err
+			}
+			for _, entry := range entries {
+				name := entry.Name()
+				if name == copiedNameFile {
+					continue // not an include
+				}
+				if !entry.IsDir() && strings.HasPrefix(name, "garbled_") && !goFiles[name] {
+					// The debug tree archives an include under its own name.
+					relPath, ok := renamed[name]
+					if !ok {
+						relPath = strings.TrimPrefix(name, "garbled_")
+					}
+					if err := rewrite(filepath.Join(pkgDir, name), relPath); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+		for _, path := range paths {
+			basename := filepath.Base(path)
+			name := hashWithPackage(tf.curPkg, basename) + ".s"
+			newPath := filepath.Join(pkgDir, name)
+			if len(nameMap) > 0 {
+				if err := rewrite(newPath, basename); err != nil {
+					return nil, err
+				}
+			}
+			newPaths = append(newPaths, newPath)
+		}
+		if err := updateDebugArtifactsGarbled(tf.curPkg, rewritten); err != nil {
+			return nil, err
+		}
+		return append(flags, newPaths...), nil
+	}
+
+	var debugArtifacts cachedDebugArtifacts
+	if flagDebugDir != "" {
+		debugArtifacts.SourceFiles = make(map[string][]byte)
+		debugArtifacts.GarbledFiles = make(map[string][]byte)
+	}
+	includes := &asmIncludes{
+		tf:       tf,
+		pkgDir:   filepath.Join(sharedTempDir, tf.curPkg.obfuscatedSourceDir()),
+		names:    make(map[string]string),
+		visiting: make(map[string]bool),
+	}
+	if flagDebugDir != "" {
+		includes.debugArtifacts = &debugArtifacts
+	}
+	for _, path := range paths {
+		basename := filepath.Base(path)
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if flagDebugDir != "" {
+			debugArtifacts.SourceFiles[basename] = src
+			if err := writeDebugDirFile(debugDirSourceSubdir, tf.curPkg, basename, src); err != nil {
+				return nil, err
+			}
+		}
+		content, err := includes.rewrite(src)
+		if err != nil {
+			return nil, err
+		}
+
+		// With assembly files, we obfuscate the filename in the temporary
+		// directory, as assembly files do not support `/*line` directives.
+		// TODO(mvdan): per cmd/asm/internal/lex, they do support `#line`.
+		newName := hashWithPackage(tf.curPkg, basename) + ".s"
+		if path, err := tf.writeSourceFile(basename, newName, content); err != nil {
+			return nil, err
+		} else {
+			newPaths = append(newPaths, path)
+		}
+		if flagDebugDir != "" {
+			debugArtifacts.GarbledFiles[basename] = content
+		}
+	}
+	if err := saveDebugArtifactsForPkg(tf.curPkg, debugCacheKindAsm, debugArtifacts); err != nil {
+		return nil, err
+	}
+
+	return append(flags, newPaths...), nil
+}
+
+// replaceGoAsmNames updates complete go_asm.h constant identifiers without
+// rewriting longer assembly symbol names which happen to share a prefix.
+//
+// Only code can name a constant. cmd/asm writes the bytes of a $"..." string or
+// $'c' rune operand into the object file as program data, and an #include
+// argument names a path, so a name spelled inside a quoted span has to keep its
+// spelling there; rewriting it would change the data and, since the operand's
+// width is fixed, usually fail the assembly. A comment is text for the reader
+// and is copied verbatim as well.
+func replaceGoAsmNames(content string, nameMap map[string]string) string {
+	var out strings.Builder
+	for _, line := range strings.SplitAfter(content, "\n") {
+		if line == "" {
+			continue
+		}
+		body := strings.TrimSuffix(line, "\n")
+		code, comment := body, ""
+		if i := asmCommentStart([]byte(body)); i >= 0 {
+			code, comment = body[:i], body[i:]
+		}
+		out.WriteString(replaceGoAsmNamesInCode(code, nameMap))
+		out.WriteString(comment)
+		if len(body) != len(line) {
+			out.WriteByte('\n')
+		}
+	}
+	return out.String()
+}
+
+// replaceGoAsmNamesInCode rewrites go_asm.h identifiers in the code part of one
+// assembly line, keeping any quoted operand's bytes verbatim.
+func replaceGoAsmNamesInCode(code string, nameMap map[string]string) string {
+	var out strings.Builder
+	out.Grow(len(code))
+	for len(code) > 0 {
+		if end, ok := asmQuotedOperandEnd(code); ok {
+			out.WriteString(code[:end])
+			code = code[end:]
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(code)
+		if !unicode.IsLetter(r) && r != '_' {
+			out.WriteString(code[:size])
+			code = code[size:]
+			continue
+		}
+		end := size
+		for end < len(code) {
+			r, size = utf8.DecodeRuneInString(code[end:])
+			if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+				break
+			}
+			end += size
+		}
+		name := code[:end]
+		if replacement := nameMap[name]; replacement != "" {
+			out.WriteString(replacement)
+		} else {
+			out.WriteString(name)
+		}
+		code = code[end:]
+	}
+	return out.String()
+}
+
+// asmQuotedOperandEnd reports the index just past a quoted operand which starts
+// code, which is a double-quoted string or a rune operand introduced by $. A
+// single quote is a rune operand only in the second form, so an apostrophe in
+// code is left alone.
+func asmQuotedOperandEnd(code string) (int, bool) {
+	i := 0
+	switch {
+	case code[0] == '"':
+	case code[0] == '$':
+		for i++; i < len(code) && (code[i] == ' ' || code[i] == '	'); i++ {
+		}
+		if i >= len(code) || (code[i] != '"' && code[i] != '\'') {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	quote := code[i]
+	for i++; i < len(code); i++ {
+		if code[i] == '\\' {
+			i++ // an escape cannot close the operand
+		} else if code[i] == quote {
+			return i + 1, true
+		}
+	}
+	return len(code), true // unterminated: keep the remaining bytes verbatim
+}
+
+// saveGoAsmNames saves go_asm.h constant name mappings to the build cache;
+// see https://go.dev/doc/asm#data-offsets.
+func (tf *transformer) saveGoAsmNames() error {
+	nameMap := make(goAsmNames) // original -> obfuscated
+	scope := tf.pkg.Scope()
+	for _, name := range scope.Names() {
+		obj := scope.Lookup(name)
+		if _, ok := obj.(*types.Const); ok {
+			nameMap["const_"+name] = "const_" + obfuscatedPackageObjectName(tf.curPkg, name)
+			continue
+		}
+		tn, ok := obj.(*types.TypeName)
+		if !ok {
+			continue
+		}
+		strct, ok := tn.Type().Underlying().(*types.Struct)
+		if !ok {
+			continue
+		}
+		obfTypeName := hashWithPackage(tf.curPkg, name)
+		nameMap[name+"__size"] = obfTypeName + "__size"
+		for field := range strct.Fields() {
+			obfFieldName := hashWithStruct(strct, field)
+			if field.Embedded() {
+				// go_asm.h names an embedded field's offset constant after the
+				// type it embeds, not after the field object, so the constant
+				// has to follow that type's obfuscated name. A field hash would
+				// name a symbol which go_asm.h never declares.
+				obfFieldName = field.Name()
+				if tname := namedType(field.Type()); tname != nil {
+					if newName, ok := tf.obfuscatedObjectName(tname); ok {
+						obfFieldName = newName
+					}
+				}
+			}
+			nameMap[name+"_"+field.Name()] = obfTypeName + "_" + obfFieldName
+		}
+	}
+	if len(nameMap) == 0 {
+		return nil
+	}
+	fsCache, err := openCache()
+	if err != nil {
+		return err
+	}
+	// TODO: if we end up with an "obfuscated name map" artifact per package,
+	// then use that directly.
+	data, err := nameMap.MarshalMsg(nil)
+	if err != nil {
+		return err
+	}
+	return fsCache.PutBytes(goAsmCacheID(tf.curPkg.GarbleActionID), data)
+}
+
+func goAsmCacheID(garbleActionID [sha256.Size]byte) [sha256.Size]byte {
+	hasher := sha256.New()
+	hasher.Write(garbleActionID[:])
+	hasher.Write([]byte("\x00go-asm-names-v1\x00"))
+	var sum [sha256.Size]byte
+	hasher.Sum(sum[:0])
+	return sum
+}
+
+// loadGoAsmNames loads the go_asm.h name mapping saved by [transformer.saveGoAsmNames].
+func loadGoAsmNames(lpkg *listedPackage) map[string]string {
+	fsCache, err := openCache()
+	if err != nil {
+		return nil
+	}
+	filename, _, err := fsCache.GetFile(goAsmCacheID(lpkg.GarbleActionID))
+	if err != nil {
+		return nil
+	}
+	data, err := os.ReadFile(filename)
+	if err != nil {
+		return nil
+	}
+	var nameMap goAsmNames
+	if _, err := nameMap.UnmarshalMsg(data); err != nil {
+		return nil
+	}
+	return nameMap
+}
+
+// isToolchainNameDependency identifies declarations that still require their
+// original spelling. Translated contracts use mappedToolchainSymbols instead;
+// runtime metadata can preserve a name independently of its declaration.
+func isToolchainNameDependency(path, name string) bool {
+	return path == "runtime" && name == "main"
+}
+
+// mappedToolchainSymbols names declarations whose semantic identities the
+// patched tools recover even though their source names are obfuscated.
+var mappedToolchainSymbols = map[string][]string{
+	"internal/abi": {"EscapeNonString", "NoEscape", "FuncPCABI0", "FuncPCABIInternal"},
+	"reflect":      {"Value", "Method", "rtype", "interfaceType", "callMethod", "callReflect", "makeFuncStub", "methodValueCall"},
+	"structs":      {"HostLayout"},
+	"embed":        {"FS"},
+	"runtime":      {"getg"},
+	// CalcStructSize recognizes the SIMD tag types by name to give the vector
+	// types their ABI layout, and an obfuscated comparison never matches.
+	"simd/archsimd": {"v128", "v256", "v512"},
+}
+
+// obfuscatedPackageObjectName is the shared package-level naming rule used by
+// source transformation and the symbol map consumed by patched tools.
+func obfuscatedPackageObjectName(lpkg *listedPackage, name string) string {
+	if !lpkg.toObfuscate() || isToolchainNameDependency(lpkg.baseImportPath(), name) ||
+		lpkg.isMainLinknameTarget(name) {
+		return name
+	}
+	newName := hashWithPackage(lpkg, name)
+	// encoding/asn1 recognizes SET suffixes on named slices. Preserve only
+	// the suffix, not the descriptive pkix identifier.
+	if lpkg.baseImportPath() == "crypto/x509/pkix" && strings.HasSuffix(name, "SET") {
+		newName += "SET"
+	}
+	return newName
+}
+
+func (tf *transformer) validateMappedSymbolNames() {
+	symbols := maps.Clone(compilerIntrinsics[tf.curPkg.ImportPath])
+	if symbols == nil {
+		symbols = make(map[string]bool)
+	}
+	for _, name := range builtinSymbols[tf.curPkg.ImportPath] {
+		symbols[name] = true
+	}
+	for _, name := range mappedToolchainSymbols[tf.curPkg.ImportPath] {
+		symbols[name] = true
+	}
+	for name := range symbols {
+		obj := tf.pkg.Scope().Lookup(name)
+		if obj == nil {
+			continue // assembly- or linker-generated symbol
+		}
+		got, obfuscated := tf.obfuscatedObjectName(obj)
+		if !obfuscated {
+			got = name
+		}
+		if want := obfuscatedPackageObjectName(tf.curPkg, name); got != want {
+			panic(fmt.Sprintf("mapped symbol naming drift for %s.%s: transformer=%q symbol-map=%q", tf.curPkg.ImportPath, name, got, want))
+		}
+	}
+}
+
+// asmNameDot returns the index in line of the first middle dot which starts a
+// symbol reference, or -1. A middle dot inside a quoted span is program data,
+// not a name: cmd/asm writes the bytes of a $"..." string or $'c' rune into the
+// object file unchanged, and its preprocessor replaces a macro body into such
+// an operand, so a literal has to be skipped whole wherever it is written. The
+// one exception, the argument of an #include, is read before this scan runs.
+func asmNameDot(line []byte) int {
+	for i := 0; i < len(line); {
+		r, size := utf8.DecodeRune(line[i:])
+		if r == '·' {
+			return i
+		}
+		if r == '"' {
+			// A double-quoted span is data in every position; an escape
+			// cannot close it.
+			j := i + size
+			for ; j < len(line); j++ {
+				if line[j] == '\\' {
+					j++
+				} else if line[j] == '"' {
+					j++
+					break
+				}
+			}
+			i = j
+			continue
+		}
+		if r == '$' {
+			// Literal operands are spelled $"text" or $'c'; an escape cannot
+			// close one.
+			j := i + size
+			for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+				j++
+			}
+			if j < len(line) && (line[j] == '"' || line[j] == '\'') {
+				quote := line[j]
+				for j++; j < len(line); j++ {
+					if line[j] == '\\' {
+						j++
+					} else if line[j] == quote {
+						j++
+						break
+					}
+				}
+				i = j
+				continue
+			}
+		}
+		i += size
+	}
+	return -1
+}
+
+// asmCommentStart returns the index in line of the first // which starts a
+// comment, or -1. A // inside a quoted operand or an include path is not a
+// comment: cmd/asm writes the bytes of a $"..." string or $'c' rune into the
+// object file unchanged and resolves the argument of an #include as a path, so
+// the quoted span has to be skipped whole.
+func asmCommentStart(line []byte) int {
+	dollar := false // the last non-space byte was $, so 'c' is a rune operand
+	for i := 0; i < len(line); {
+		c := line[i]
+		if c == ' ' || c == '	' {
+			i++
+			continue
+		}
+		prevDollar := dollar
+		dollar = c == '$'
+		switch c {
+		case '"', '\'':
+			// A double quote only opens a string, while a single quote is a
+			// rune operand of $ and may also be an apostrophe in text.
+			if c == '\'' && !prevDollar {
+				i++
+				continue
+			}
+			for i++; i < len(line); i++ {
+				if line[i] == '\\' {
+					i++ // an escape cannot close the literal
+				} else if line[i] == c {
+					i++
+					break
+				}
+			}
+			continue
+		case '/':
+			if i+1 < len(line) && line[i+1] == '/' {
+				return i
+			}
+		}
+		i++
+	}
+	return -1
+}
+
+func (tf *transformer) replaceAsmNames(buf *bytes.Buffer, remaining []byte) {
+	// We need to replace all function references with their obfuscated name
+	// counterparts.
+	// Luckily, all func names in Go assembly files are immediately followed
+	// by the unicode "middle dot", like:
+	//
+	//	TEXT ·privateAdd(SB),$0-24
+	//	TEXT runtime∕internal∕sys·Ctz64(SB), NOSPLIT, $0-12
+	//
+	// Note that import paths in assembly, like `runtime∕internal∕sys` above,
+	// use Unicode periods and slashes rather than the ASCII ones used by `go list`.
+	// We need to convert to ASCII to find the right package information.
+	const (
+		asmPeriod = '·'
+		goPeriod  = '.'
+		asmSlash  = '∕'
+		goSlash   = '/'
+	)
+	asmPeriodLen := utf8.RuneLen(asmPeriod)
+
+	for {
+		periodIdx := asmNameDot(remaining)
+		if periodIdx < 0 {
+			buf.Write(remaining)
+			remaining = nil
+			break
+		}
+
+		// The package name ends at the first rune which cannot be part of a Go
+		// import path, such as a comma or space.
+		pkgStart := periodIdx
+		for pkgStart >= 0 {
+			c, size := utf8.DecodeLastRune(remaining[:pkgStart])
+			if !unicode.IsLetter(c) && c != '_' && c != asmSlash && !unicode.IsDigit(c) {
+				break
+			}
+			pkgStart -= size
+		}
+		// The package name might actually be longer, e.g:
+		//
+		//	JMP test∕with·many·dots∕main∕imported·PublicAdd(SB)
+		//
+		// We have `test∕with` so far; grab `·many·dots∕main∕imported` as well.
+		pkgEnd := periodIdx
+		lastAsmPeriod := -1
+		for i := pkgEnd + asmPeriodLen; i <= len(remaining); {
+			c, size := utf8.DecodeRune(remaining[i:])
+			if c == asmPeriod {
+				lastAsmPeriod = i
+			} else if !unicode.IsLetter(c) && c != '_' && c != asmSlash && !unicode.IsDigit(c) {
+				if lastAsmPeriod > 0 {
+					pkgEnd = lastAsmPeriod
+				}
+				break
+			}
+			i += size
+		}
+		asmPkgPath := string(remaining[pkgStart:pkgEnd])
+
+		// A middle dot names an assembly symbol only when a Go identifier
+		// follows it. Anything else is program text: a block comment may
+		// separate words · like this, and the dot there must be kept
+		// verbatim rather than hashed with an empty name.
+		afterDot := remaining[pkgEnd+asmPeriodLen:]
+		nameEnd := 0
+		for nameEnd < len(afterDot) {
+			c, size := utf8.DecodeRune(afterDot[nameEnd:])
+			if !unicode.IsLetter(c) && c != '_' && !unicode.IsDigit(c) {
+				break
+			}
+			nameEnd += size
+		}
+		if nameEnd == 0 {
+			buf.Write(remaining[:pkgEnd+asmPeriodLen])
+			remaining = afterDot
+			continue
+		}
+		name := string(afterDot[:nameEnd])
+
+		// Write the bytes before our unqualified `·foo` or qualified `pkg·foo`.
+		buf.Write(remaining[:pkgStart])
+
+		// If the name was qualified, fetch the package, and write the
+		// obfuscated import path if needed.
+		lpkg := tf.curPkg
+		if asmPkgPath != "" {
+			if asmPkgPath != tf.curPkg.Name {
+				goPkgPath := asmPkgPath
+				goPkgPath = strings.ReplaceAll(goPkgPath, string(asmPeriod), string(goPeriod))
+				goPkgPath = strings.ReplaceAll(goPkgPath, string(asmSlash), string(goSlash))
+				var err error
+				lpkg, err = listPackage(tf.curPkg, goPkgPath)
+				if errors.Is(err, ErrNotFound) {
+					// Assembly qualifiers need not name Go packages, as with
+					// Arrow's clib·_memcpy. Preserve these custom symbols.
+					buf.Write(remaining[pkgStart : pkgEnd+asmPeriodLen])
+					remaining = remaining[pkgEnd+asmPeriodLen:]
+					continue
+				}
+				if err != nil {
+					panic(err) // shouldn't happen
+				}
+			}
+			if lpkg.toObfuscate() {
+				obfuscatedPath := lpkg.obfuscatedImportPath()
+				if obfuscatedPath == lpkg.ImportPath {
+					// Keep the assembly spelling (Unicode slash/period) when the
+					// package path is intentionally preserved.
+					buf.WriteString(asmPkgPath)
+				} else {
+					// Hashed import paths currently contain no slashes.
+					buf.WriteString(obfuscatedPath)
+				}
+			} else {
+				buf.WriteString(asmPkgPath)
+			}
+		}
+
+		// Write the middle dot and advance the remaining slice.
+		buf.WriteRune(asmPeriod)
+		remaining = afterDot[nameEnd:]
+
+		if lpkg.toObfuscate() && !isToolchainNameDependency(lpkg.baseImportPath(), name) {
+			newName := hashWithPackage(lpkg, name)
+			if flagDebug { // TODO(mvdan): remove once https://go.dev/issue/53465 if fixed
+				log.Printf("asm name %q hashed with %x to %q", name, tf.curPkg.GarbleActionID, newName)
+			}
+			buf.WriteString(newName)
+		} else {
+			buf.WriteString(name)
+		}
+	}
+}
+
+// asmIncludes copies the local headers which an assembly file includes into the
+// package's garbled source directory, and rewrites the names inside them.
+//
+// One value is used for the duration of one transformAsm pass, but a package
+// has one pass per assembly file, so copies are also detected on disk: a header
+// which an earlier assembly file already copied with the same content is reused.
+type asmIncludes struct {
+	tf             *transformer
+	pkgDir         string
+	names          map[string]string // include path to copied name, or missingHeader
+	visiting       map[string]bool   // include paths being processed, to reject cycles
+	debugArtifacts *cachedDebugArtifacts
+}
+
+const missingHeader = "missing header path"
+
+// copiedNameFile records the copies whose name is not simply "garbled_" plus the
+// header's basename, so the second assembler pass can still archive them under
+// their original name. It lives in the package's temporary directory, which both
+// passes share, and is not part of the build.
+const copiedNameFile = "garbled_include_names.txt"
+
+// copy reads one include, rewrites the names in it and in the headers it
+// includes, and copies it into the package's temporary directory. It returns the
+// name to use in the #include line. A missing file is reported as missing, so
+// the caller can leave a header provided by Go or the system alone.
+func (ai *asmIncludes) copy(includePath string) (string, bool, error) {
+	if ai.visiting[includePath] {
+		return "", false, fmt.Errorf("assembly include cycle at %q", includePath)
+	}
+	content, err := os.ReadFile(includePath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", true, nil
+	} else if err != nil {
+		return "", false, err
+	}
+
+	ai.visiting[includePath] = true
+	defer delete(ai.visiting, includePath)
+
+	if ai.debugArtifacts != nil {
+		basename := filepath.Base(includePath)
+		ai.debugArtifacts.SourceFiles[basename] = content
+		if err := writeDebugDirFile(debugDirSourceSubdir, ai.tf.curPkg, basename, content); err != nil {
+			return "", false, err
+		}
+	}
+
+	out, err := ai.rewrite(content)
+	if err != nil {
+		return "", false, err
+	}
+
+	name, err := ai.writeCopy(includePath, out)
+	if err != nil {
+		return "", false, err
+	}
+	if ai.debugArtifacts != nil {
+		ai.debugArtifacts.GarbledFiles[filepath.Base(includePath)] = out
+	}
+	return name, false, nil
+}
+
+// asmIncludeOperand returns the operand of an include directive, or false when
+// the line is not one. cmd/asm/internal/lex reads '#' and then the next token,
+// so whitespace between the hash and the directive word is legal and has to be
+// accepted here too; without it the header is neither copied nor rewritten and
+// the assembler falls back to the plaintext file in the package directory.
+func asmIncludeOperand(line string) (string, bool) {
+	rest, ok := strings.CutPrefix(line, "#")
+	if !ok {
+		return "", false
+	}
+	rest = strings.TrimLeft(rest, " \t")
+	operand, ok := strings.CutPrefix(rest, "include")
+	if !ok {
+		return "", false
+	}
+	// The directive word ends at whitespace or at the quoted file name.
+	if operand != "" && operand[0] != ' ' && operand[0] != '\t' && operand[0] != '"' {
+		return "", false
+	}
+	return operand, true
+}
+
+// rewrite copies the headers which src includes, rewrites the names in src and
+// in those copies, and returns the result. A header may include another header
+// which names package symbols or go_asm.h constants; it has to be copied and
+// rewritten too, because the assembler resolves includes against the working
+// directory and would otherwise read the plaintext file. A whole-line comment
+// is kept, since it may be a directive such as //go:build; any other comment is
+// discarded, except the two bytes inside a quoted operand or include path,
+// which are program data.
+func (ai *asmIncludes) rewrite(src []byte) ([]byte, error) {
+	var out bytes.Buffer
+	for rest := src; len(rest) > 0; {
+		line := rest
+		if i := bytes.IndexByte(rest, '\n'); i >= 0 {
+			line, rest = rest[:i], rest[i+1:]
+		} else {
+			rest = nil
+		}
+		text := string(line)
+		bare := text
+		if i := asmCommentStart(line); i == 0 {
+			// A whole-line comment may be a directive such as //go:build.
+			out.WriteString(text)
+			out.WriteByte('\n')
+			continue
+		} else if i > 0 {
+			bare = text[:i]
+		}
+		// Preprocessor lines to include another file, with or without
+		// whitespace between '#' and the directive word.
+		// For example: #include "foo.h" or # include "foo.h"
+		if quoted, ok := asmIncludeOperand(bare); ok {
+			name, found, err := ai.include(quoted)
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				out.WriteString(bare) // a header file provided by Go or the system
+			} else {
+				out.WriteString("#include ")
+				out.WriteString(strconv.Quote(name))
+			}
+			out.WriteByte('\n')
+			continue
+		}
+		// Anything else is regular assembly; replace function names.
+		ai.tf.replaceAsmNames(&out, []byte(bare))
+		out.WriteByte('\n')
+	}
+	return out.Bytes(), nil
+}
+
+// include resolves the file named by one #include directive and copies it. It
+// returns the name to write in the directive, and false when the header does
+// not exist, so the caller can leave a path provided by Go or the system
+// alone. Each pass sees the same header again in a later file and a header in
+// the headers it includes, so the outcome is remembered per include path.
+func (ai *asmIncludes) include(quoted string) (string, bool, error) {
+	quoted = strings.TrimSpace(quoted)
+	includePath, err := strconv.Unquote(quoted)
+	if err != nil { // note that strconv.Unquote errors do not include the input string
+		return "", false, fmt.Errorf("cannot unquote %q: %v", quoted, err)
+	}
+	name, ok := ai.names[includePath]
+	if !ok {
+		var missing bool
+		if name, missing, err = ai.copy(includePath); err != nil {
+			return "", false, err
+		}
+		if missing {
+			name = missingHeader
+		}
+		ai.names[includePath] = name
+	}
+	return name, name != missingHeader, nil
+}
+
+// writeCopy writes a rewritten header under a name derived from its basename,
+// falling back to a name derived from the whole include path when another header
+// of the same package already took the flat name with different content.
+func (ai *asmIncludes) writeCopy(includePath string, content []byte) (string, error) {
+	basename := filepath.Base(includePath)
+	// The assembler's first pass runs before the compiler, so the package's
+	// directory may not exist yet; [transformer.writeSourceFile] creates it for
+	// the assembly file itself and this is the same directory.
+	if err := os.MkdirAll(ai.pkgDir, 0o777); err != nil {
+		return "", err
+	}
+	// The different name ensures we don't use the unobfuscated file.
+	candidates := []string{
+		"garbled_" + basename,
+		"garbled_" + hashWithPackage(ai.tf.curPkg, includePath) + "_" + basename,
+	}
+	for _, name := range candidates {
+		path := filepath.Join(ai.pkgDir, name)
+		switch old, err := os.ReadFile(path); {
+		case err == nil && bytes.Equal(old, content):
+			return name, nil // an earlier assembly file of this package copied it
+		case err == nil:
+			continue // a different header owns this name
+		case !errors.Is(err, fs.ErrNotExist):
+			return "", err
+		}
+		if err := writeFileExclusive(path, content); err != nil {
+			return "", err
+		}
+		if flagDebugDir != "" {
+			// The debug tree archives an include under its basename.
+			if err := writeDebugDirFile(debugDirGarbledSubdir, ai.tf.curPkg, basename, content); err != nil {
+				return "", err
+			}
+		}
+		if name != "garbled_"+basename {
+			if err := ai.recordCopiedName(name, basename); err != nil {
+				return "", err
+			}
+		}
+		return name, nil
+	}
+	return "", fmt.Errorf("assembly include %q: no free name for %q", includePath, basename)
+}
+
+func (ai *asmIncludes) recordCopiedName(name, basename string) error {
+	f, err := os.OpenFile(filepath.Join(ai.pkgDir, copiedNameFile), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o666)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(f, "%s\t%s\n", name, basename)
+	if err2 := f.Close(); err == nil {
+		err = err2
+	}
+	return err
+}
+
+// copiedNames loads the name-to-basename map which [asmIncludes.writeCopy]
+// recorded, so a copy with a distinct name is archived under its real basename.
+func copiedNames(pkgDir string) map[string]string {
+	data, err := os.ReadFile(filepath.Join(pkgDir, copiedNameFile))
+	if err != nil {
+		return nil
+	}
+	names := make(map[string]string)
+	for _, line := range strings.Split(string(data), "\n") {
+		if name, basename, ok := strings.Cut(line, "\t"); ok {
+			names[name] = basename
+		}
+	}
+	return names
+}
+
+// writeSourceFile is a mix between os.CreateTemp and os.WriteFile, as it writes a
+// named source file in sharedTempDir given an input buffer.
+//
+// Note that the file is created under a directory tree following curPkg's
+// import path, mimicking how files are laid out in modules and GOROOT.
+func (tf *transformer) writeSourceFile(basename, obfuscated string, content []byte) (string, error) {
+	// Uncomment for some quick debugging. Do not delete.
+	// fmt.Fprintf(os.Stderr, "\n-- %s/%s --\n%s", curPkg.ImportPath, basename, content)
+
+	if flagDebugDir != "" {
+		if err := writeDebugDirFile(debugDirGarbledSubdir, tf.curPkg, basename, content); err != nil {
+			return "", err
+		}
+	}
+	// We use the obfuscated import path to hold the temporary files.
+	// Assembly files do not support line directives to set positions,
+	// so the only way to not leak the import path is to replace it.
+	pkgDir := filepath.Join(sharedTempDir, tf.curPkg.obfuscatedSourceDir())
+	if err := os.MkdirAll(pkgDir, 0o777); err != nil {
+		return "", err
+	}
+	dstPath := filepath.Join(pkgDir, obfuscated)
+	if err := writeFileExclusive(dstPath, content); err != nil {
+		return "", err
+	}
+	return dstPath, nil
+}
+
+func (tf *transformer) transformCompile(args []string) ([]string, error) {
+	flags, paths := splitFlagsFromFiles(args, ".go")
+	flags, err := tf.transformCoverageConfig(flags)
+	if err != nil {
+		return nil, err
+	}
+	var debugArtifacts cachedDebugArtifacts
+	if flagDebugDir != "" {
+		debugArtifacts.SourceFiles = make(map[string][]byte)
+		debugArtifacts.GarbledFiles = make(map[string][]byte)
+		for _, path := range paths {
+			content, err := os.ReadFile(path)
+			if err != nil {
+				return nil, err
+			}
+			basename := filepath.Base(path)
+			debugArtifacts.SourceFiles[basename] = content
+			if err := writeDebugDirFile(debugDirSourceSubdir, tf.curPkg, basename, content); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// We will force the linker to drop DWARF via -w, so don't spend time
+	// generating it.
+	flags = append(flags, "-dwarf=false")
+
+	// The Go file paths given to the compiler are always absolute paths.
+	files, err := parseFiles(tf.curPkg, "", paths)
+	if err != nil {
+		return nil, err
+	}
+
+	// Literal and control flow obfuscation uses math/rand, so seed it deterministically.
+	randSeed := tf.curPkg.GarbleActionID[:]
+	if flagSeed.present() {
+		randSeed = flagSeed.bytes
+	}
+	// log.Printf("seeding math/rand with %x\n", randSeed)
+	tf.obfRand = mathrand.New(mathrand.NewSource(int64(binary.BigEndian.Uint64(randSeed))))
+
+	// Even if loadPkgCache below finds a direct cache hit,
+	// other parts of garble still need type information to obfuscate.
+	// We could potentially avoid this by saving the type info we need in the cache,
+	// although in general that wouldn't help much, since it's rare for Go's cache
+	// to miss on a package and for our cache to hit.
+	// The go/ssa builder needs Selections and Instances; we build SSA for control
+	// flow obfuscation, reflection, and non-standard packages whose calls may
+	// forward values to a reflected interface implementation downstream.
+	withSSAInfo := flagControlFlow || flagLiterals || tf.curPkg.hasDep("reflect") || !tf.curPkg.Standard
+	if tf.pkg, tf.info, err = typecheck(tf.curPkg.ImportPath, files, tf.origImporter, withSSAInfo); err != nil {
+		return nil, err
+	}
+	if flagLiterals && tf.curPkg.baseImportPath() == "embed" {
+		var patched bool
+		for i, file := range files {
+			if patchedBasename(filepath.Base(paths[i])) == "embed.go" {
+				if err := patchEmbedPackage(file); err != nil {
+					return nil, err
+				}
+				patched = true
+			}
+		}
+		if !patched {
+			return nil, fmt.Errorf("could not patch embed package: embed.go not found")
+		}
+		if tf.pkg, tf.info, err = typecheck(tf.curPkg.ImportPath, files, tf.origImporter, withSSAInfo); err != nil {
+			return nil, err
+		}
+	}
+
+	var (
+		ssaPkg       *ssa.Package
+		requiredPkgs []string
+	)
+	if flagControlFlow {
+		ssaPkg = ssaBuildPkg(tf.pkg, files, tf.info)
+
+		newFileName, newFile, affectedFiles, err := ctrlflow.Obfuscate(fset, ssaPkg, files, tf.obfRand)
+		if err != nil {
+			return nil, err
+		}
+
+		if newFile != nil {
+			files = append(files, newFile)
+			paths = append(paths, newFileName)
+			for _, file := range affectedFiles {
+				tf.useAllImports(file)
+			}
+			if tf.pkg, tf.info, err = typecheck(tf.curPkg.ImportPath, files, tf.origImporter, flagLiterals); err != nil {
+				return nil, err
+			}
+
+			for _, imp := range newFile.Imports {
+				path, err := strconv.Unquote(imp.Path.Value)
+				if err != nil {
+					panic(err) // should never happen
+				}
+				requiredPkgs = append(requiredPkgs, path)
+			}
+		}
+	}
+
+	if tf.curPkgCache, err = loadPkgCache(tf.curPkg, tf.pkg, files, tf.info, ssaPkg); err != nil {
+		return nil, err
+	}
+	if flagLiterals && tf.curPkg.toObfuscate() {
+		if err := tf.obfuscateEmbeds(files, flags); err != nil {
+			return nil, err
+		}
+		flags, err = tf.obfuscateEmbedFiles(flags)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// These maps are not kept in pkgCache, since they are only needed to obfuscate curPkg.
+	// Compute fieldToStruct first so runtime patches can use it.
+	tf.fieldToStruct = computeFieldToStruct(tf.info)
+	tf.validateMappedSymbolNames()
+
+	if flagLiterals && tf.curPkg.toObfuscate() && !isRuntimePkgPath(tf.curPkg.baseImportPath()) {
+		if tf.linkerVariableStrings, err = computeLinkerVariableStrings(tf.pkg, files, flagValue(flags, "-p") == "main"); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(tf.curPkg.SFiles) > 0 && tf.curPkg.toObfuscate() {
+		if err := tf.saveGoAsmNames(); err != nil {
+			return nil, err
+		}
+	}
+
+	flags = alterTrimpath(flags)
+	newImportCfg, err := tf.processImportCfg(flags, requiredPkgs)
+	if err != nil {
+		return nil, err
+	}
+
+	// Note that the main package always uses `-p main`, even though it's not an import path.
+	flags = flagSetValue(flags, "-p", tf.curPkg.obfuscatedImportPath())
+
+	newPaths := make([]string, 0, len(files))
+	runtimeStrippedByFile := make(map[string]map[string]bool)
+
+	for i, file := range files {
+		basename := filepath.Base(paths[i])
+		// The per-file patches below match the package's own file names, but a
+		// covered build compiles '<base>.cover.go' copies, so the rules have to
+		// see the name of the file cmd/cover rewrote.
+		patchName := patchedBasename(basename)
+		log.Printf("obfuscating %s", basename)
+		// A package rebuilt for a test binary carries a " [pkg.test]" suffix in
+		// its import path, but it is the same package: the runtime-only patches
+		// below have to reach that copy as well, or the linker and the runtime
+		// disagree about the pclntab it reads at startup.
+		switch tf.curPkg.baseImportPath() {
+		case "runtime":
+			if flagTiny {
+				// strip unneeded runtime code
+				strippedFunctions, strippedVMAName := stripRuntime(patchName, file)
+				runtimeStrippedByFile[patchName] = strippedFunctions
+				if patchName == "set_vma_name_linux.go" && sharedCache.GoEnv.GOOS == "linux" && !strippedVMAName {
+					panic("runtime stripping rule did not match set_vma_name_linux.go:setVMAName")
+				}
+				tf.useAllImports(file)
+			}
+			if patchName == "symtab.go" {
+				updateEntryOffset(file, entryOffKey(), tf.info)
+			}
+		case "internal/abi":
+			if patchName == "symtab.go" {
+				updateMagicValue(file, magicValue())
+			}
+		}
+		if flagTiny {
+			stripFatalMessages(tf.curPkg.baseImportPath(), file)
+		}
+		if err := tf.transformDirectives(file.Comments); err != nil {
+			return nil, err
+		}
+		file = tf.transformGoFile(file)
+		file.Name.Name = tf.curPkg.obfuscatedPackageName()
+
+		src, err := printFile(tf.curPkg, file)
+		if err != nil {
+			return nil, err
+		}
+
+		// We hide Go source filenames via "//line" directives,
+		// so there is no need to use obfuscated filenames here.
+		if path, err := tf.writeSourceFile(basename, basename, src); err != nil {
+			return nil, err
+		} else {
+			newPaths = append(newPaths, path)
+		}
+		if flagDebugDir != "" {
+			// printFile prints into a shared buffer which the next file
+			// overwrites, so the artifact must own its bytes.
+			debugArtifacts.GarbledFiles[basename] = bytes.Clone(src)
+		}
+	}
+	if tf.curPkg.baseImportPath() == "runtime" && flagTiny {
+		validateDirectRuntimeStripping(runtimeStrippedByFile)
+	}
+	if err := saveDebugArtifactsForPkg(tf.curPkg, debugCacheKindCompile, debugArtifacts); err != nil {
+		return nil, err
+	}
+	flags = flagSetValue(flags, "-importcfg", newImportCfg)
+
+	if tf.compilerMethodNames, err = writeCompilerMethodNames(tf.info); err != nil {
+		return nil, err
+	}
+	return append(flags, newPaths...), nil
+}
+
+// transformDirectives rewrites toolchain directives in comments to replace
+// local names with their obfuscated versions.
+func (tf *transformer) transformDirectives(comments []*ast.CommentGroup) error {
+	for _, group := range comments {
+		for _, comment := range group.List {
+			dir, ok := ast.ParseDirective(token.NoPos, comment.Text)
+			if !ok || dir.Tool != "go" {
+				continue
+			}
+			switch dir.Name {
+			case "linkname", "linknamestd":
+				// We can have either just one argument:
+				//
+				//	//go:linkname localName
+				//
+				// Or two arguments, where the second may refer to a name in a
+				// different package:
+				//
+				//	//go:linkname localName newName
+				//	//go:linkname localName pkg.newName
+				//
+				// Go 1.27's //go:linknamestd takes the same arguments;
+				// it only differs in relaxing the linker's checklinkname
+				// restriction for references to standard library symbols.
+				fields := strings.Fields(comment.Text)
+				if len(fields) < 2 {
+					continue
+				}
+				localName := fields[1]
+				if obj, ok := tf.pkg.Scope().Lookup(localName).(*types.Var); ok {
+					if tf.linknamedGlobals == nil {
+						tf.linknamedGlobals = make(map[*types.Var]bool)
+					}
+					tf.linknamedGlobals[obj] = true
+				}
+				newName := ""
+				if len(fields) == 3 {
+					newName = fields[2]
+				}
+				switch newName {
+				case "runtime.lastmoduledatap", "runtime.moduledataverify1":
+					// Linknaming to the var and function above is used by github.com/bytedance/sonic/loader
+					// to inject functions into the runtime, but that breaks as garble patches
+					// the runtime to change the function header magic number.
+					//
+					// Given that Go is locking down access to runtime internals via go:linkname,
+					// and what sonic does was never supported and is a hack,
+					// refuse to build before the user sees confusing run-time panics.
+					return fmt.Errorf("garble does not support packages with a //go:linkname to %s", newName)
+				}
+
+				localName, newName = tf.transformLinkname(localName, newName)
+				fields[1] = localName
+				if len(fields) == 3 {
+					fields[2] = newName
+				}
+
+				if flagDebug { // TODO(mvdan): remove once https://go.dev/issue/53465 if fixed
+					log.Printf("linkname %q changed to %q", comment.Text, strings.Join(fields, " "))
+				}
+				comment.Text = strings.Join(fields, " ")
+			case "cgo_import_dynamic", "cgo_import_static":
+				fields := strings.Fields(comment.Text)
+				if len(fields) < 2 {
+					continue
+				}
+				if localNamePart, ok := strings.CutPrefix(fields[1], tf.curPkg.baseImportPath()+"."); ok {
+					fields[1] = tf.curPkg.obfuscatedImportPath() + "." + obfuscatedPackageObjectName(tf.curPkg, localNamePart)
+				}
+				comment.Text = strings.Join(fields, " ")
+			}
+		}
+	}
+	return nil
+}
+
+// listedTestVariant returns the listed external test package whose plain
+// import path is path, or nil when the build contains no such package. Its
+// test files live in the directory of the package under test, so it is never
+// listed under its own import path, only as a variant of the tested package.
+func listedTestVariant(path string) *listedPackage {
+	if sharedCache == nil || sharedCache.ListedPackages == nil {
+		return nil
+	}
+	for _, pkg := range sharedCache.ListedPackages.all() {
+		if pkg.ForTest != "" && pkg.baseImportPath() == path {
+			return pkg
+		}
+	}
+	return nil
+}
+
+func (tf *transformer) transformLinkname(localName, newName string) (string, string) {
+	localName = obfuscatedPackageObjectName(tf.curPkg, localName)
+	if newName == "" {
+		return localName, ""
+	}
+	// Frozen snapshots keep the same runtime ABI. Resolve it against the
+	// selected implementation, not an absent unversioned package listing.
+	switch newName {
+	case "crypto/internal/fips140.fatal", "crypto/internal/fips140.getIndicator", "crypto/internal/fips140.setIndicator":
+		if pkg := fips140Package(); pkg != nil {
+			name := strings.TrimPrefix(newName, "crypto/internal/fips140.")
+			return localName, pkg.obfuscatedImportPath() + "." + hashWithPackage(pkg, name)
+		}
+		return localName, newName
+	}
+	// If the new name is of the form "pkgpath.Name", and we've obfuscated
+	// "Name" in that package, rewrite the directive to use the obfuscated name.
+	dotCnt := strings.Count(newName, ".")
+	if dotCnt < 1 {
+		// cgo-generated code uses linknames to made up symbol names,
+		// which do not have a package path at all.
+		// Replace the comment in case the local name was obfuscated.
+		return localName, newName
+	}
+	switch newName {
+	case "main.main", "main..inittask", "runtime..inittask":
+		// The runtime uses some special symbols with "..".
+		// We aren't touching those at the moment.
+		return localName, newName
+	}
+
+	// The dot separating the package path from the name always comes after
+	// the last slash, as the name cannot contain slashes. Skip any earlier
+	// dots, which are part of the path itself, such as the domain name in
+	// "golang.org/x/net/internal/http3_test.protocolSetHTTP3".
+	pkgSplit := max(strings.LastIndex(newName, "/"), 0)
+	var foreignName string
+	var lpkg *listedPackage
+	for {
+		i := strings.Index(newName[pkgSplit:], ".")
+		if i < 0 {
+			// We couldn't find a prefix that matched a known package.
+			// The linker's main path need not be in the listing. The receiver
+			// stays plaintext, but exported methods must match interfaces in
+			// other packages and use a hash that doesn't depend on main.
+			if target, ok := strings.CutPrefix(newName, "main."); ok {
+				if recv, name, ok := strings.Cut(target, "."); ok && token.IsIdentifier(name) && token.IsExported(name) {
+					return localName, "main." + recv + "." + obfuscatedMethodName(name)
+				}
+			}
+			// Probably a made up name like above, but with a dot.
+			return localName, newName
+		}
+		pkgSplit += i
+		pkgPath := newName[:pkgSplit]
+		pkgSplit++ // skip over the dot
+
+		if strings.HasSuffix(pkgPath, "_test") {
+			// runtime uses a go:linkname to metrics_test, which an ordinary
+			// build does not contain, so that directive is left alone. A test
+			// build does contain the external test package under this name,
+			// listed as a variant of the package it tests, and garble
+			// obfuscates that variant's symbols like any other package's.
+			if lpkg = listedTestVariant(pkgPath); lpkg != nil {
+				foreignName = newName[pkgSplit:]
+				break
+			}
+			continue
+		}
+
+		var err error
+		lpkg, err = listPackage(tf.curPkg, pkgPath)
+		if err == nil {
+			foreignName = newName[pkgSplit:]
+			break
+		}
+		if errors.Is(err, ErrNotFound) {
+			// No match; find the next dot.
+			continue
+		}
+		if errors.Is(err, ErrNotDependency) {
+			fmt.Fprintf(os.Stderr,
+				"//go:linkname refers to %s - add `import _ %q` for garble to find the package",
+				newName, pkgPath)
+			return localName, newName
+		}
+		panic(err) // shouldn't happen
+	}
+
+	if !lpkg.toObfuscate() {
+		// We're not obfuscating that package or name.
+		return localName, newName
+	}
+	if isToolchainNameDependency(lpkg.baseImportPath(), foreignName) {
+		// The declaration keeps its name, but the package path is obfuscated
+		// like any other reference to it. Leaving the original path here emits
+		// a directive pointing at a package which the build no longer contains,
+		// which only shows up once the shim is reachable, such as the runtime's
+		// sync/atomic wrappers under -race.
+		return localName, lpkg.obfuscatedImportPath() + "." + foreignName
+	}
+
+	var newForeignName string
+	if receiver, name, ok := strings.Cut(foreignName, "."); ok {
+		// Handle both pkg/path.Receiver.method and pkg/path.(*Receiver).method.
+		receiver, pointer := strings.CutPrefix(receiver, "(*")
+		if pointer {
+			receiver, _ = strings.CutSuffix(receiver, ")")
+		}
+		receiver = obfuscatedPackageObjectName(lpkg, receiver)
+		if pointer {
+			receiver = "(*" + receiver + ")"
+		}
+		name = methodName(lpkg, name)
+		newForeignName = receiver + "." + name
+	} else {
+		// pkg/path.function
+		newForeignName = hashWithPackage(lpkg, foreignName)
+	}
+
+	newName = lpkg.obfuscatedImportPath() + "." + newForeignName
+	return localName, newName
+}
+
+// processImportCfg parses the importcfg file passed to a compile or link step.
+// It also builds a new importcfg file to account for obfuscated import paths.
+func (tf *transformer) processImportCfg(flags []string, requiredPkgs []string) (newImportCfg string, _ error) {
+	importCfg := flagValue(flags, "-importcfg")
+	if importCfg == "" {
+		return "", fmt.Errorf("could not find -importcfg argument")
+	}
+	data, err := os.ReadFile(importCfg)
+	if err != nil {
+		return "", err
+	}
+
+	var packagefiles, importmaps [][2]string
+
+	// using for track required but not imported packages
+	var newIndirectImports map[string]bool
+	if requiredPkgs != nil {
+		newIndirectImports = make(map[string]bool)
+		for _, pkg := range requiredPkgs {
+			// unsafe is a special case, it's not a real dependency
+			if pkg == "unsafe" {
+				continue
+			}
+
+			newIndirectImports[pkg] = true
+		}
+	}
+
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		verb, args, found := strings.Cut(line, " ")
+		if !found {
+			continue
+		}
+		key, value, found := strings.Cut(args, "=")
+		if !found {
+			continue
+		}
+		switch verb {
+		case "importmap":
+			importmaps = append(importmaps, [2]string{key, value})
+		case "packagefile":
+			packagefiles = append(packagefiles, [2]string{key, value})
+			delete(newIndirectImports, key)
+		}
+	}
+
+	// Produce the modified importcfg file.
+	// This is mainly replacing the obfuscated paths.
+	// Note that we range over maps, so this is non-deterministic, but that
+	// should not matter as the file is treated like a lookup table.
+	newCfg, err := os.CreateTemp(sharedTempDir, "importcfg")
+	if err != nil {
+		return "", err
+	}
+	for _, pair := range importmaps {
+		beforePath, afterPath := pair[0], pair[1]
+		lpkg, err := listPackage(tf.curPkg, beforePath)
+		if err != nil {
+			return "", err
+		}
+		if lpkg.toObfuscate() {
+			// Note that beforePath is not the canonical path.
+			// For beforePath="vendor/foo", afterPath and
+			// lpkg.ImportPath can be just "foo".
+			// Don't use obfuscatedImportPath here.
+			beforePath = hashWithPackage(lpkg, beforePath)
+
+			afterPath = lpkg.obfuscatedImportPath()
+		}
+		fmt.Fprintf(newCfg, "importmap %s=%s\n", beforePath, afterPath)
+	}
+
+	if len(newIndirectImports) > 0 {
+		f, err := os.Open(filepath.Join(sharedTempDir, actionGraphFileName))
+		if err != nil {
+			return "", fmt.Errorf("cannot open action graph file: %v", err)
+		}
+		defer f.Close()
+
+		var actions []struct {
+			Mode    string
+			Package string
+			Objdir  string
+		}
+		if err := json.NewDecoder(f).Decode(&actions); err != nil {
+			return "", fmt.Errorf("cannot parse action graph file: %v", err)
+		}
+
+		// theoretically action graph can be long, to optimise it process it in one pass
+		// with an early exit when all the required imports are found
+		for _, action := range actions {
+			if action.Mode != "build" {
+				continue
+			}
+			if ok := newIndirectImports[action.Package]; !ok {
+				continue
+			}
+
+			packagefiles = append(packagefiles, [2]string{action.Package, filepath.Join(action.Objdir, "_pkg_.a")}) // file name hardcoded in compiler
+			delete(newIndirectImports, action.Package)
+			if len(newIndirectImports) == 0 {
+				break
+			}
+		}
+
+		if len(newIndirectImports) > 0 {
+			return "", fmt.Errorf("cannot resolve required packages from action graph file: %v", requiredPkgs)
+		}
+	}
+
+	for _, pair := range packagefiles {
+		impPath, pkgfile := pair[0], pair[1]
+		lpkg, err := listPackage(tf.curPkg, impPath)
+		if err != nil {
+			// TODO: it's unclear why an importcfg can include an import path
+			// that's not a dependency in an edge case with "go test ./...".
+			// See exporttest/*.go in testdata/scripts/test.txt.
+			// For now, spot the pattern and avoid the unnecessary error;
+			// the dependency is unused, so the packagefile line is redundant.
+			// This still triggers as of go1.24.
+			if strings.HasSuffix(tf.curPkg.ImportPath, ".test]") && strings.HasPrefix(tf.curPkg.ImportPath, impPath) {
+				continue
+			}
+			return "", err
+		}
+		impPath = lpkg.obfuscatedImportPath()
+		fmt.Fprintf(newCfg, "packagefile %s=%s\n", impPath, pkgfile)
+	}
+
+	// Uncomment to debug the transformed importcfg. Do not delete.
+	// newCfg.Seek(0, 0)
+	// io.Copy(os.Stderr, newCfg)
+
+	if err := newCfg.Close(); err != nil {
+		return "", err
+	}
+	return newCfg.Name(), nil
+}
+
+func (tf *transformer) useAllImports(file *ast.File) {
+	if tf.usedAllImportsFiles == nil {
+		tf.usedAllImportsFiles = make(map[*ast.File]bool)
+	} else if ok := tf.usedAllImportsFiles[file]; ok {
+		return
+	}
+	tf.usedAllImportsFiles[file] = true
+
+	for _, imp := range file.Imports {
+		if imp.Name != nil && imp.Name.Name == "_" {
+			continue
+		}
+
+		pkgName := tf.info.PkgNameOf(imp)
+		pkgScope := pkgName.Imported().Scope()
+		var nameObj types.Object
+		for _, name := range pkgScope.Names() {
+			if obj := pkgScope.Lookup(name); obj.Exported() && isSafeForInstanceType(obj.Type()) {
+				nameObj = obj
+				break
+			}
+		}
+		if nameObj == nil {
+			// A package exporting only generic declarations cannot provide a
+			// stand-alone reference here. Keep its initialization without
+			// leaving an unused named import after the function moves.
+			// The original type information identifies surviving uses after
+			// control-flow conversion removed the annotated function body.
+			used := false
+			ast.Inspect(file, func(n ast.Node) bool {
+				id, ok := n.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				obj := tf.info.Uses[id]
+				if obj == pkgName || (imp.Name != nil && imp.Name.Name == "." && obj != nil && obj.Pkg() == pkgName.Imported()) {
+					used = true
+				}
+				return true
+			})
+			if !used {
+				imp.Name = ast.NewIdent("_")
+			}
+			continue
+		}
+		spec := &ast.ValueSpec{Names: []*ast.Ident{ast.NewIdent("_")}}
+		decl := &ast.GenDecl{Specs: []ast.Spec{spec}}
+
+		nameIdent := ast.NewIdent(nameObj.Name())
+		var nameExpr ast.Expr = nameIdent
+		// PkgNameOf already accounts for an explicit import name.
+		if pkgName.Name() != "." {
+			nameExpr = &ast.SelectorExpr{
+				X:   ast.NewIdent(pkgName.Name()),
+				Sel: nameIdent,
+			}
+		}
+
+		switch nameObj.(type) {
+		case *types.Const:
+			// const _ = <value>
+			decl.Tok = token.CONST
+			spec.Values = []ast.Expr{nameExpr}
+		case *types.Var, *types.Func:
+			// var _ = <value>
+			decl.Tok = token.VAR
+			spec.Values = []ast.Expr{nameExpr}
+		case *types.TypeName:
+			// var _ <type>
+			decl.Tok = token.VAR
+			spec.Type = nameExpr
+		default:
+			continue // skip *types.Builtin and others
+		}
+
+		// Ensure that types.Info.Uses is up to date.
+		tf.info.Uses[nameIdent] = nameObj
+		file.Decls = append(file.Decls, decl)
+	}
+}
+
+// obfuscatedObjectName returns obj's obfuscated name and whether it is obfuscated
+// at all. It is the single source of truth for garble's name obfuscation, used by
+// transformGoFile to rewrite identifiers and by "garble map" to report names.
+//
+// obj may belong to curPkg or any dependency, found via [listPackage]. tf.fieldToStruct
+// must be populated when obj may be a struct field.
+func (tf *transformer) obfuscatedObjectName(obj types.Object) (string, bool) {
+	pkg := obj.Pkg()
+	if pkg == nil {
+		return "", false // universe scope
+	}
+	name := obj.Name()
+	if fn, ok := obj.(*types.Func); ok && fn.Signature().Recv() != nil {
+		lpkg, err := listPackage(tf.curPkg, pkg.Path())
+		if err != nil {
+			panic(err)
+		}
+		newName := methodName(lpkg, name)
+		return newName, newName != name
+	}
+
+	path := pkg.Path()
+
+	lpkg, err := listPackage(tf.curPkg, path)
+	if err != nil {
+		panic(err) // shouldn't happen
+	}
+	if !lpkg.toObfuscate() {
+		return "", false // we're not obfuscating this package
+	}
+	if isToolchainNameDependency(path, name) {
+		return "", false
+	}
+	debugName := "variable"
+
+	// log.Printf("%s: %#v %T", fset.Position(node.Pos()), node, obj)
+	switch obj := obj.(type) {
+	case *types.Var:
+		if obj.IsField() {
+			debugName = "field"
+			// From this point on, we deal with struct fields.
+
+			// Fields don't get hashed with the package's action ID.
+			// They get hashed with the type of their parent struct.
+			// This is because one struct can be converted to another,
+			// as long as the underlying types are identical,
+			// even if the structs are defined in different packages.
+			//
+			// TODO: Consider only doing this for structs where all
+			// fields are exported. We only need this special case
+			// for cross-package conversions, which can't work if
+			// any field is unexported. If that is done, add a test
+			// that ensures unexported fields from different
+			// packages result in different obfuscated names.
+			originObj := obj.Origin()
+			strct := tf.fieldToStruct[originObj]
+			if strct == nil {
+				panic("could not find struct for field " + name)
+			}
+			newName := hashWithStruct(strct, originObj)
+			if flagDebug { // TODO(mvdan): remove once https://go.dev/issue/53465 if fixed
+				log.Printf("%s %q hashed with struct fields to %q", debugName, name, newName)
+			}
+			return newName, true
+		}
+		if pkg == tf.pkg && obj.Parent() == pkg.Scope() &&
+			name != tf.coverageNames.MetaVar && name != tf.coverageNames.PkgIdVar {
+			if mapped := tf.coverageCounterName(name); mapped != "" {
+				return mapped, true
+			}
+		}
+		// A non-field variable is always obfuscated; fall through to hashing.
+
+	case *types.Const:
+		debugName = "constant"
+	case *types.TypeName:
+		debugName = "type"
+	case *types.Func:
+		debugName = "func"
+		// The compiler and linker recognize package initialization and the
+		// executable entry point. Test discovery has already happened in
+		// cmd/go; its generated references are transformed along with tests.
+		if name == "init" || name == "main" && pkg.Name() == "main" {
+			return "", false
+		}
+	default:
+		return "", false // we only want to rename the above
+	}
+
+	newName := obfuscatedPackageObjectName(lpkg, name)
+	// TODO: probably move the debugf lines inside the hash funcs
+	if flagDebug { // TODO(mvdan): remove once https://go.dev/issue/53465 if fixed
+		log.Printf("%s %q hashed with %x… to %q", debugName, name, lpkg.GarbleActionID[:4], newName)
+	}
+	return newName, true
+}
+
+// staticLiteralInits returns the package-scope variables whose initializer must
+// keep its compile-time constant value. The compiler names the coverage
+// metadata variable in the -coveragecfg file, marks it read-only, and hands its
+// address to runtime.addCovMeta, so decoding that array at initialization time
+// would store into read-only data.
+func (tf *transformer) staticLiteralInits() map[*types.Var]bool {
+	name := tf.coverageNames.MetaVar
+	if name == "" {
+		return nil
+	}
+	obj, ok := tf.pkg.Scope().Lookup(name).(*types.Var)
+	if !ok {
+		return nil
+	}
+	return map[*types.Var]bool{obj: true}
+}
+
+// transformGoFile obfuscates the provided Go syntax file.
+func (tf *transformer) transformGoFile(file *ast.File) *ast.File {
+	// Only obfuscate the literals here if the flag is on
+	// and if the package in question is to be obfuscated.
+	//
+	// We can't obfuscate literals in the runtime and its dependencies,
+	// because obfuscated literals sometimes escape to heap,
+	// and that's not allowed in the runtime itself.
+	if flagLiterals && tf.curPkg.toObfuscate() && !isRuntimePkgPath(tf.curPkg.baseImportPath()) {
+		var original map[ast.Decl]bool
+		path := tf.curPkg.baseImportPath()
+		if path == "crypto/internal/fips140" || strings.HasPrefix(path, "crypto/internal/fips140/") {
+			original = make(map[ast.Decl]bool, len(file.Decls))
+			for _, decl := range file.Decls {
+				original[decl] = true
+			}
+		}
+		var inits []literals.GlobalInit
+		file, inits = literals.ObfuscateWithGlobalInits(tf.obfRand, file, tf.info, tf.linkerVariableStrings, tf.embeddedValues, tf.staticLiteralInits(), randomName, tf.curPkgCache.PureConstructors)
+		if original != nil {
+			localizeFIPSProxies(file, original)
+		}
+		tf.literalGlobalInits = append(tf.literalGlobalInits, inits...)
+
+		// some imported constants might not be needed anymore, remove unnecessary imports
+		tf.useAllImports(file)
+	}
+
+	pre := func(cursor *astutil.Cursor) bool {
+		node, ok := cursor.Node().(*ast.Ident)
+		if !ok {
+			return true
+		}
+		name := node.Name
+		if name == "_" {
+			return true // unnamed remains unnamed
+		}
+		obj := tf.info.ObjectOf(node)
+		if obj == nil {
+			_, isImplicit := tf.info.Defs[node]
+			_, parentIsFile := cursor.Parent().(*ast.File)
+			if !isImplicit || parentIsFile {
+				// We only care about nil objects in the switch scenario below.
+				return true
+			}
+			// In a type switch like "switch foo := bar.(type) {",
+			// "foo" is being declared as a symbolic variable,
+			// as it is only actually declared in each "case SomeType:".
+			//
+			// As such, the symbolic "foo" in the syntax tree has no object,
+			// but it is still recorded under Defs with a nil value.
+			// We still want to obfuscate that syntax tree identifier,
+			// so if we detect the case, create a dummy types.Var for it.
+			//
+			// Note that "package mypkg" also denotes a nil object in Defs,
+			// and we don't want to treat that "mypkg" as a variable,
+			// so avoid that case by checking the type of cursor.Parent.
+			obj = types.NewVar(node.Pos(), tf.pkg, name, nil)
+		}
+		if vr, ok := obj.(*types.Var); ok && vr.Embedded() {
+			// The docs for ObjectOf say:
+			//
+			//     If id is an embedded struct field, ObjectOf returns the
+			//     field (*Var) it defines, not the type (*TypeName) it uses.
+			//
+			// If this embedded field is a type alias, we want to
+			// handle the alias's TypeName instead of treating it as
+			// the type the alias points to.
+			//
+			// Alternatively, if we don't have an alias, we still want to
+			// use the embedded type, not the field.
+			tname := namedType(obj.Type())
+			if tname == nil {
+				return true // unnamed type (probably a basic type, e.g. int)
+			}
+			obj = tname
+		}
+
+		if newName, ok := tf.obfuscatedObjectName(obj); ok {
+			node.Name = newName
+		}
+		return true
+	}
+	post := func(cursor *astutil.Cursor) bool {
+		imp, ok := cursor.Node().(*ast.ImportSpec)
+		if !ok {
+			return true
+		}
+		path, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			panic(err) // should never happen
+		}
+		// We're importing an obfuscated package.
+		// Replace the import path with its obfuscated version.
+		lpkg, err := listPackage(tf.curPkg, path)
+		if err != nil {
+			panic(err) // should never happen
+		}
+		// Note that a main package is imported via its original import path.
+		imp.Path.Value = strconv.Quote(lpkg.obfuscatedImportPath())
+		// If the import was unnamed, give it the name of the
+		// original package name, to keep references working.
+		if imp.Name == nil {
+			imp.Name = &ast.Ident{
+				NamePos: imp.Path.ValuePos, // ensure it ends up on the same line
+				Name:    lpkg.Name,
+			}
+		}
+		return true
+	}
+
+	return astutil.Apply(file, pre, post).(*ast.File)
+}
+
+func (tf *transformer) transformLink(args []string) ([]string, error) {
+	// We can't split by the ".a" extension, because cached object files
+	// lack any extension.
+	flags, args := splitFlagsFromArgs(args)
+
+	newImportCfg, err := tf.processImportCfg(flags, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	// Make sure -X works with obfuscated identifiers. With -literals,
+	// ordinary packages receive these values during compilation instead.
+	xflags := slices.Collect(flagValues(flags, "-X"))
+	var keptFlags []string
+	for i := 0; i < len(flags); i++ {
+		if flags[i] == "-X" && i+1 < len(flags) {
+			i++
+			continue
+		}
+		if strings.HasPrefix(flags[i], "-X=") {
+			continue
+		}
+		keptFlags = append(keptFlags, flags[i])
+	}
+	flags = keptFlags
+	for _, val := range xflags {
+		flags = append(flags, "-X="+val)
+		// val is in the form of "foo.com/bar.name=value".
+		fullName, stringValue, found := strings.Cut(val, "=")
+		if !found {
+			continue // invalid
+		}
+
+		// fullName is "foo.com/bar.name"
+		i := strings.LastIndexByte(fullName, '.')
+		if i < 0 {
+			continue // invalid; let cmd/link report it
+		}
+		path, name := fullName[:i], fullName[i+1:]
+
+		// If the package path is "main", it's the current top-level
+		// package we are linking. Otherwise, resolve the package through
+		// listPackage, which prefers the test variant of a package that the
+		// test binary actually depends on. A direct map lookup would pick
+		// the non-variant entry, whose obfuscated names do not exist in the
+		// binary, so the -X assignment would be silently ignored by cmd/link.
+		lpkg := tf.curPkg
+		if path != "main" {
+			var err error
+			lpkg, err = listPackage(tf.curPkg, path)
+			if err != nil {
+				// Perhaps a typo, perhaps not part of the build.
+				// cmd/link ignores those, so we should too.
+				continue
+			}
+		}
+		if flagLiterals && lpkg.toObfuscate() && !isRuntimePkgPath(lpkg.baseImportPath()) {
+			// Compilation already injected the value. Leaving either spelling
+			// here would add a plaintext string to the binary.
+			flags = flags[:len(flags)-1]
+			continue
+		}
+		newName := hashWithPackage(lpkg, name)
+		flags = append(flags, fmt.Sprintf("-X=%s.%s=%s", lpkg.obfuscatedImportPath(), newName, stringValue))
+	}
+
+	// Starting in Go 1.17, Go's version is implicitly injected by the linker.
+	// It's the same method as -X, so we can override it with an extra flag.
+	flags = append(flags, "-X=runtime.buildVersion=unknown")
+
+	// Ensure we strip the -buildid flag, to not leak any build IDs for the
+	// link operation or the main package's compilation.
+	flags = flagSetValue(flags, "-buildid", "")
+
+	// Clearing Go's build ID is not enough when linking externally,
+	// as the C toolchain adds one of its own, such as ELF's
+	// .note.gnu.build-id. -B=none asks cmd/link for no native build ID.
+	// macOS is the exception, as its dynamic linker refuses to load
+	// binaries which lack an LC_UUID load command.
+	if sharedCache.GoEnv.GOOS != "darwin" {
+		flags = append(flags, "-B=none")
+	}
+
+	// Strip debug information and symbol tables.
+	flags = append(flags, "-w", "-s")
+
+	flags = flagSetValue(flags, "-importcfg", newImportCfg)
+
+	return append(flags, args...), nil
+}

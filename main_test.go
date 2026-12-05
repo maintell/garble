@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"go/ast"
+	"go/parser"
 	"go/printer"
 	"go/token"
 	"io/fs"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +28,7 @@ import (
 	"github.com/rogpeppe/go-internal/testscript"
 
 	ah "mvdan.cc/garble/internal/asthelper"
+	"mvdan.cc/garble/internal/literals"
 )
 
 var proxyURL string
@@ -45,7 +48,20 @@ func TestMain(m *testing.M) {
 		return
 	}
 	testscript.Main(garbleMain{m}, map[string]func(){
-		"garble": main,
+		"garble":      main,
+		"fipscorrupt": corruptFIPSChecksum,
+		"buildid": func() {
+			if len(os.Args) != 2 {
+				fmt.Fprintln(os.Stderr, "usage: buildid path")
+				os.Exit(2)
+			}
+			id, err := buildidOf(os.Args[1])
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			fmt.Print(id)
+		},
 	})
 }
 
@@ -124,6 +140,9 @@ func TestScript(t *testing.T) {
 		// TODO: this condition should probably be supported by gotooltest
 		Condition: func(cond string) (bool, error) {
 			switch cond {
+			case "qemu-riscv64":
+				_, err := exec.LookPath("qemu-riscv64")
+				return err == nil, nil
 			case "cgo":
 				out, err := exec.Command("go", "env", "CGO_ENABLED").Output()
 				if err != nil {
@@ -141,12 +160,21 @@ func TestScript(t *testing.T) {
 		},
 		Cmds: map[string]func(ts *testscript.TestScript, neg bool, args []string){
 			"sleep":             sleep,
+			"cache-build":       cacheBuild,
 			"binsubstr":         binsubstr,
 			"bincmp":            bincmp,
 			"generate-literals": generateLiterals,
 			"setenvfile":        setenvfile,
 			"grepfiles":         grepfiles,
 			"setup-go":          setupGo,
+			"literal-inits": func(ts *testscript.TestScript, neg bool, args []string) {
+				if neg || len(args) != 3 || (args[2] != "weak" && args[2] != "strong") {
+					ts.Fatalf("usage: literal-inits source graph weak|strong")
+				}
+				checkLiteralInitReachability(ts, ts.MkAbs(args[0]), []byte(ts.ReadFile(args[1])), []int{0, 1}, func(i int) bool {
+					return i == 0 || args[2] == "strong"
+				})
+			},
 		},
 		UpdateScripts:       *update,
 		RequireExplicitExec: true,
@@ -208,8 +236,6 @@ func bincmp(ts *testscript.TestScript, neg bool, args []string) {
 	for _, arg := range args {
 		switch arg {
 		case "stdout", "stderr":
-			// Note that the diffoscope call below would not deal with
-			// stdout/stderr either.
 			ts.Fatalf("bincmp is for binary files. did you mean cmp?")
 		}
 	}
@@ -222,15 +248,6 @@ func bincmp(ts *testscript.TestScript, neg bool, args []string) {
 		return
 	}
 	if data1 != data2 {
-		if _, err := exec.LookPath("diffoscope"); err == nil {
-			// We'll error below; ignore the exec error here.
-			ts.Exec("diffoscope",
-				"--diff-context", "2", // down from 7 by default
-				"--max-text-report-size", "4096", // no limit (in bytes) by default; avoid huge output
-				ts.MkAbs(args[0]), ts.MkAbs(args[1]))
-		} else {
-			ts.Logf("diffoscope not found; skipping")
-		}
 		outDir := "bincmp_output"
 		err := os.MkdirAll(outDir, 0o777)
 		ts.Check(err)
@@ -249,32 +266,21 @@ func bincmp(ts *testscript.TestScript, neg bool, args []string) {
 		err = file2.Close()
 		ts.Check(err)
 
-		ts.Logf("wrote files to %s and %s", file1.Name(), file2.Name())
+		ts.Logf("wrote files to %s and %s; try inspecting with diffoscope",
+			file1.Name(), file2.Name())
 		sizeDiff := len(data2) - len(data1)
-		ts.Fatalf("%s and %s differ; diffoscope above, size diff: %+d",
+		ts.Fatalf("%s and %s differ; size diff: %+d",
 			args[0], args[1], sizeDiff)
 	}
 }
 
-var testRand = mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
+// Ensure deterministic randomness between test runs.
+var testRand = mathrand.New(mathrand.NewSource(12345678))
 
-func generateStringLit(minSize int) *ast.BasicLit {
-	buffer := make([]byte, minSize)
-	_, err := testRand.Read(buffer)
-	if err != nil {
-		panic(err)
-	}
+const uniqueLitString = "garble_unique_string"
 
-	return ah.StringLit(string(buffer) + "a_unique_string_that_is_part_of_all_extra_literals")
-}
-
-// generateLiterals creates a new source code file with a few random literals inside.
-// All literals contain the string "a_unique_string_that_is_part_of_all_extra_literals"
-// so we can later check if they are all obfuscated by looking for this substring.
-// The code is designed such that the Go compiler does not optimize away the literals,
-// which would destroy the test.
-// This is achieved by defining a global variable `var x = ""` and an `init` function
-// which appends all literals to `x`.
+// generateLiterals creates a source file with random string literals appended
+// to a global var in init, preventing the compiler from optimizing them away.
 func generateLiterals(ts *testscript.TestScript, neg bool, args []string) {
 	if neg {
 		ts.Fatalf("unsupported: ! generate-literals")
@@ -300,29 +306,32 @@ func generateLiterals(ts *testscript.TestScript, neg bool, args []string) {
 
 	var statements []ast.Stmt
 
-	// Assignments which append 100 random small literals to x: `x += "the_small_random_literal"`
+	// 100 literals up to MaxSize, all containing uniqueLitString.
 	for range 100 {
+		randSize := testRand.Intn(literals.MaxSize - len(uniqueLitString) + 1)
+		buffer := make([]byte, randSize)
+		testRand.Read(buffer)
 		statements = append(
 			statements,
 			&ast.AssignStmt{
 				Lhs: []ast.Expr{ast.NewIdent("x")},
 				Tok: token.ADD_ASSIGN,
-				Rhs: []ast.Expr{generateStringLit(1 + testRand.Intn(255))},
+				Rhs: []ast.Expr{ah.StringLit(string(buffer) + uniqueLitString)},
 			},
 		)
 	}
 
-	// Assignments which append 5 random huge literals to x: `x += "the_huge_random_literal"`
-	// We add huge literals to make sure we obfuscate them fast.
-	// 5 * 128KiB is large enough that it would take a very, very long time
-	// to obfuscate those literals if too complex obfuscators are used.
+	// 5 huge literals past MaxSize exercise the bounded-AST decoder.
 	for range 5 {
+		size := literals.MaxSize + 1 + testRand.Intn(128<<10)
+		buffer := make([]byte, size)
+		testRand.Read(buffer)
 		statements = append(
 			statements,
 			&ast.AssignStmt{
 				Lhs: []ast.Expr{ast.NewIdent("x")},
 				Tok: token.ADD_ASSIGN,
-				Rhs: []ast.Expr{generateStringLit(128 << 10)},
+				Rhs: []ast.Expr{ah.StringLit(string(buffer) + uniqueLitString)},
 			},
 		)
 	}
@@ -411,6 +420,23 @@ func setupGo(ts *testscript.TestScript, neg bool, args []string) {
 	ts.Setenv("GOROOT", "")
 }
 
+func TestSplitFlagsFromFiles(t *testing.T) {
+	t.Parallel()
+	backing, err := filepath.Abs("backing.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{".go", ".s"} {
+		for _, path := range []string{"./backing.txt", backing} {
+			flags := []string{"-p", "package.go", "-trimpath", backing + "=>original" + ext + ";unused=>", "-pack"}
+			args := append(slices.Clone(flags), "normal"+ext, path)
+			gotFlags, gotPaths := splitFlagsFromFiles(args, ext)
+			qt.Assert(t, qt.DeepEquals(gotFlags, flags))
+			qt.Assert(t, qt.DeepEquals(gotPaths, []string{"normal" + ext, path}))
+		}
+	}
+}
+
 func TestSplitFlagsFromArgs(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -440,6 +466,36 @@ func TestSplitFlagsFromArgs(t *testing.T) {
 			[2][]string{{"-race"}, {"pkg"}},
 		},
 		{
+			"PrefixedBoolFlagsAndArgs",
+			[]string{"-test.v", "pkg"},
+			[2][]string{{"-test.v"}, {"pkg"}},
+		},
+		{
+			"SeparatorAfterFlag",
+			[]string{"-trimpath", "--", "pkg"},
+			[2][]string{{"-trimpath", "--"}, {"pkg"}},
+		},
+		{
+			"SeparatorFirst",
+			[]string{"--", "pkg"},
+			[2][]string{{"--"}, {"pkg"}},
+		},
+		{
+			"LongBoolFlagsAndArgs",
+			[]string{"--trimpath", "pkg"},
+			[2][]string{{"--trimpath"}, {"pkg"}},
+		},
+		{
+			"LongExplicitBoolFlag",
+			[]string{"--race=false", "pkg"},
+			[2][]string{{"--race=false"}, {"pkg"}},
+		},
+		{
+			"LongValueFlag",
+			[]string{"--tags", "tag", "pkg"},
+			[2][]string{{"--tags", "tag"}, {"pkg"}},
+		},
+		{
 			"ExplicitBoolFlag",
 			[]string{"-race=true", "pkg"},
 			[2][]string{{"-race=true"}, {"pkg"}},
@@ -453,6 +509,39 @@ func TestSplitFlagsFromArgs(t *testing.T) {
 
 			qt.Assert(t, qt.DeepEquals(got, test.want))
 		})
+	}
+}
+
+func TestSplitTestArgs(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		goArgs   []string
+		testArgs []string
+	}{
+		{"Args", []string{"."}, []string{"-args", "payload", "-race"}},
+		{"LongArgs", []string{"-v"}, []string{"--args", "payload", "-race"}},
+		{"Terminator", []string{"."}, []string{"--", "payload", "-race"}},
+		{"FlagValues", []string{"--tags", "-args", "-test.run", "--args", ".", "-custom"}, []string{"--args", "-race"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			args := append(slices.Clone(test.goArgs), test.testArgs...)
+			goArgs, testArgs := splitTestArgs(args)
+			qt.Assert(t, qt.DeepEquals(goArgs, test.goArgs))
+			qt.Assert(t, qt.DeepEquals(testArgs, test.testArgs))
+		})
+	}
+}
+
+func TestTestBooleanFlags(t *testing.T) {
+	for _, name := range []string{"artifacts", "benchmem", "failfast", "fullpath", "short", "v"} {
+		for _, prefix := range []string{"-", "-test.", "--test."} {
+			arg := prefix + name
+			flags, args := splitFlagsFromArgs([]string{arg, "pkg"})
+			qt.Assert(t, qt.DeepEquals(flags, []string{arg}))
+			qt.Assert(t, qt.DeepEquals(args, []string{"pkg"}))
+			forwarded, _ := filterForwardBuildFlags([]string{arg, "-tags", "tag"})
+			qt.Assert(t, qt.DeepEquals(forwarded, []string{"-tags", "tag"}))
+		}
 	}
 }
 
@@ -478,6 +567,16 @@ func TestFilterForwardBuildFlags(t *testing.T) {
 			"NonBinarySkipped",
 			[]string{"-o", "binary", "-tags", "foo"},
 			[]string{"-tags", "foo"},
+		},
+		{
+			"UnknownTestBooleanThenBuildFlag",
+			[]string{"-custom", "-tags=special", "-count=1"},
+			[]string{"-tags=special"},
+		},
+		{
+			"UnknownTestValueThenBuildFlag",
+			[]string{"-custom", "value", "-tags", "special"},
+			[]string{"-tags", "special"},
 		},
 	}
 	for _, test := range tests {
@@ -511,5 +610,208 @@ func TestFlagValue(t *testing.T) {
 			got := flagValue(test.flags, test.flagName)
 			qt.Assert(t, qt.DeepEquals(got, test.want))
 		})
+	}
+}
+
+func TestEffectiveBuildFlags(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		goflags string
+		forward []string
+		want    string
+	}{
+		{"NoGoflags", "", []string{"-ldflags=-X=main.v=argv"}, "-X=main.v=argv"},
+		{"OnlyGoflags", "-ldflags=-X=main.v=goflags", nil, "-X=main.v=goflags"},
+		{"CommandLineWins", "-ldflags=-X=main.v=goflags", []string{"-ldflags=-X=main.v=argv"}, "-X=main.v=argv"},
+		{"DoubleDashGoflags", "--ldflags=-X=main.v=goflags", nil, "-X=main.v=goflags"},
+		{"MalformedGoflags", "-ldflags='unterminated", []string{"-ldflags=-X=main.v=argv"}, "-X=main.v=argv"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			got := flagValue(effectiveBuildFlags(test.goflags, test.forward), "-ldflags")
+			qt.Assert(t, qt.Equals(got, test.want))
+		})
+	}
+}
+
+// requireBuiltinSymbols asserts that the generated toolchain symbol table lists
+// every name, reporting a missing symbol with the expectation it serves.
+func requireBuiltinSymbols(t *testing.T, pkg, want string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if !slices.Contains(builtinSymbols[pkg], name) {
+			t.Errorf("%s.%s %s", pkg, name, want)
+		}
+	}
+}
+
+func TestRuntimeFuncIDBuiltinSymbols(t *testing.T) {
+	requireBuiltinSymbols(t, "runtime", "must be included in the assembler symbol map",
+		"abort", "asmcgocall", "asyncPreempt", "cgocallback", "corostart",
+		"debugCallV2", "deferreturn", "gcBgMarkWorker", "goexit", "gogo",
+		"gopanic", "handleAsyncEvent", "main", "mcall", "morestack", "mstart",
+		"panicwrap", "rt0_go", "runCleanups", "runFinalizers", "sigpanic",
+		"systemstack", "systemstack_switch",
+	)
+}
+
+func TestRuntimeGoexitToolchainDependency(t *testing.T) {
+	if isToolchainNameDependency("runtime", "goexit") {
+		t.Fatal("runtime.goexit must use the translated symbol map")
+	}
+	requireBuiltinSymbols(t, "runtime", "must be included in the linker symbol map", "goexit")
+}
+
+func TestRuntimeAddmoduledataBuiltinSymbol(t *testing.T) {
+	requireBuiltinSymbols(t, "runtime", "must be included in the linker symbol map", "addmoduledata")
+}
+
+func TestRuntimeModuledataBuiltinSymbol(t *testing.T) {
+	requireBuiltinSymbols(t, "runtime", "must be included in the linker symbol map", "moduledata", "modulehash")
+}
+
+func TestRuntimeAsmcgocallLandingpadBuiltinSymbol(t *testing.T) {
+	requireBuiltinSymbols(t, "runtime", "must be included in the assembler symbol map", "asmcgocall_landingpad")
+}
+
+func TestRuntimeBuiltinSymbolsExcludeNonSymbolLiterals(t *testing.T) {
+	for _, name := range []string{"elf_", "go", "retpoline", "test"} {
+		if slices.Contains(builtinSymbols["runtime"], name) {
+			t.Errorf("runtime.%s is not a complete symbol name", name)
+		}
+	}
+}
+
+func TestFuzzCoverageBoundarySymbols(t *testing.T) {
+	requireBuiltinSymbols(t, "internal/fuzz", "must be included in the linker symbol map", "_counters", "_ecounters")
+}
+
+func TestRuntimeGeneratedLinkerSymbols(t *testing.T) {
+	requireBuiltinSymbols(t, "runtime", "must be included in the linker symbol map", "buildVersion", "modinfo", "unreachableMethod")
+}
+
+func TestTranslatedNameCheckSymbols(t *testing.T) {
+	requireBuiltinSymbols(t, "runtime",
+		"must be in the symbol map so patched tools can translate the obfuscated name", "quoted", "throw")
+	requireBuiltinSymbols(t, "internal/byteorder", "must be in the symbol map so the inliner recognizes it as cheap",
+		"LEUint16", "LEUint32", "LEUint64",
+		"BEUint16", "BEUint32", "BEUint64",
+		"LEPutUint16", "LEPutUint32", "LEPutUint64",
+		"BEPutUint16", "BEPutUint32", "BEPutUint64",
+		"LEAppendUint16", "LEAppendUint32", "LEAppendUint64",
+		"BEAppendUint16", "BEAppendUint32", "BEAppendUint64",
+	)
+	if isToolchainNameDependency("internal/abi", "NoEscape") ||
+		!slices.Contains(mappedToolchainSymbols["internal/abi"], "NoEscape") {
+		t.Error("internal/abi.NoEscape must use the translated symbol map for cheap-call recognition")
+	}
+}
+
+func TestRuntimeAllocationHelpersCanBeRenamed(t *testing.T) {
+	for _, name := range []string{
+		"mallocgcSmallNoScanSC2", "mallocgcSmallNoScanSC7",
+		"mallocgcSmallScanNoHeaderSC1", "mallocgcSmallScanNoHeaderSC7",
+		"mallocgcTinySC2",
+	} {
+		if !slices.Contains(builtinSymbols["runtime"], name) {
+			t.Errorf("runtime.%s is missing from the symbol map", name)
+		}
+		if isToolchainNameDependency("runtime", name) {
+			t.Errorf("runtime.%s is unnecessarily exempted from renaming", name)
+		}
+	}
+}
+
+func TestStructsHostLayoutToolchainDependency(t *testing.T) {
+	if isToolchainNameDependency("structs", "HostLayout") ||
+		!slices.Contains(mappedToolchainSymbols["structs"], "HostLayout") {
+		t.Fatal("structs.HostLayout must use its translated declaration identity")
+	}
+}
+
+func TestAsmIncludeOperand(t *testing.T) {
+	tests := []struct {
+		line string
+		want string
+		ok   bool
+	}{
+		{`#include "foo.h"`, ` "foo.h"`, true},
+		{`# include "foo.h"`, ` "foo.h"`, true},
+		{`#  include "foo.h"`, ` "foo.h"`, true},
+		{"#\tinclude \"foo.h\"", " \"foo.h\"", true},
+		{`#include"foo.h"`, `"foo.h"`, true},
+		{`#include_next "foo.h"`, "", false},
+		{`#includedir "foo.h"`, "", false},
+		{`#define foo "bar.h"`, "", false},
+		{`MOVD $x, R3`, "", false},
+	}
+	for _, test := range tests {
+		got, ok := asmIncludeOperand(test.line)
+		if got != test.want || ok != test.ok {
+			t.Errorf("asmIncludeOperand(%q) = %q, %v; want %q, %v", test.line, got, ok, test.want, test.ok)
+		}
+	}
+}
+
+func TestReplaceGoAsmNamesPreservesOtherIdentifiers(t *testing.T) {
+	nameMap := map[string]string{
+		"asm__size": "obfuscated__size",
+		"wasm_pc":   "obfuscated_pc",
+	}
+	input := "#include \"garbled_asm_ppc64x.h\"\nMOVD $asm__size, R3\nCall wasm_pc_f_loop(SB)\nMOVD $wasm_pc, R4\n" +
+		// A quoted operand and a comment are program text, not references to
+		// the go_asm.h constant they spell.
+		"DATA ·msg+0(SB)/12, $\"asm__size...\" // see asm__size above\n" +
+		"DATA ·rune+0(SB)/1, $'a'\n"
+	want := "#include \"garbled_asm_ppc64x.h\"\nMOVD $obfuscated__size, R3\nCall wasm_pc_f_loop(SB)\nMOVD $obfuscated_pc, R4\n" +
+		"DATA ·msg+0(SB)/12, $\"asm__size...\" // see asm__size above\n" +
+		"DATA ·rune+0(SB)/1, $'a'\n"
+	if got := replaceGoAsmNames(input, nameMap); got != want {
+		t.Fatalf("replaceGoAsmNames() = %q, want %q", got, want)
+	}
+}
+
+func TestEmbedOpenByteBuffer(t *testing.T) {
+	out, err := exec.Command("go", "env", "GOROOT").Output()
+	qt.Assert(t, qt.IsNil(err))
+	goroot := strings.TrimSpace(string(out))
+	file, err := parser.ParseFile(fset, filepath.Join(goroot, "src", "embed", "embed.go"), nil, 0)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.IsNil(patchEmbedPackage(file)))
+	var source strings.Builder
+	qt.Assert(t, qt.IsNil(printer.Fprint(&source, fset, file)))
+	if !strings.Contains(source.String(), "func garbleEmbedDecode(s string) []byte") ||
+		strings.Contains(source.String(), "string(garbleBlobDecode(s))") {
+		t.Fatal("embed decode must return its byte buffer without a string copy")
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		spec, ok := n.(*ast.TypeSpec)
+		if !ok || spec.Name.Name != "openFile" {
+			return true
+		}
+		fields := spec.Type.(*ast.StructType).Fields.List
+		field := fields[len(fields)-1]
+		var typ strings.Builder
+		qt.Assert(t, qt.IsNil(printer.Fprint(&typ, fset, field.Type)))
+		qt.Assert(t, qt.Equals(field.Names[0].Name, "data"))
+		qt.Assert(t, qt.Equals(typ.String(), "[]byte"))
+		return false
+	})
+}
+
+func TestReverseContentPreservesRuntimeFrames(t *testing.T) {
+	const input = "runtime.main()\n	runtime/proc.go:1 +0x1\nruntime.goexit()\n	runtime/asm_amd64.s:1 +0x1\n"
+	var out strings.Builder
+	modified, err := reverseContent(&out, strings.NewReader(input), strings.NewReplacer(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if modified {
+		t.Fatal("reverseContent reported a modification without a matching replacement")
+	}
+	if got := out.String(); got != input {
+		t.Fatalf("reverseContent removed runtime frames:\n%s", got)
 	}
 }
